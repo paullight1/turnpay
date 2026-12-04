@@ -1322,6 +1322,7 @@ model ProviderExchangeOrder {
   transactionId    String                  @unique
   createKeyHash    String
   status           String                  @default("AWAITING_PAYMENT")
+  autoReleasePending Boolean               @default(false)
   fundingReference String?                 @unique
   fundedAt         DateTime?
   payoutReference  String?                 @unique
@@ -1336,6 +1337,7 @@ model ProviderExchangeOrder {
   treasuryEntries  ExchangeTreasuryEntry[]
 
   @@unique([userId, createKeyHash])
+  @@index([autoReleasePending, createdAt])
   @@index([status, createdAt])
   @@map("provider_exchange_orders")
 }

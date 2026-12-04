@@ -127,11 +127,12 @@ class KoraQuote {
 
 class KoraOrder {
   final String id, reference, status;
+  final bool autoReleasePending;
   final String? payoutReference;
   final Map<String, dynamic>? payment;
   final KoraQuote quote;
   KoraOrder._(this.id, this.reference, this.status, this.quote,
-      this.payoutReference, this.payment);
+      this.payoutReference, this.payment, this.autoReleasePending);
   factory KoraOrder.fromJson(Map<String, dynamic> data) {
     final status = _text(data, 'status');
     if (![
@@ -152,7 +153,8 @@ class KoraOrder {
         status,
         KoraQuote.fromJson(koraMap(data['quote'])),
         data['payoutReference'] as String?,
-        data['payment'] is Map ? koraMap(data['payment']) : null);
+        data['payment'] is Map ? koraMap(data['payment']) : null,
+        data['autoReleasePending'] == true);
   }
   bool get active =>
       ['AWAITING_PAYMENT', 'READY', 'PROCESSING'].contains(status);

@@ -2,6 +2,7 @@ import { KoraCollectionsService } from '../src/kora/kora-collections.service';
 import { GhsWithdrawalsService } from '../src/kora/ghs-withdrawals.service';
 import { PrismaClient } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
+import { PaystackTransferApprovalService } from '../src/paystack/paystack-transfer-approval.service';
 import { ProviderExchangeService } from '../src/exchange/provider-exchange.service';
 import { ProviderExchangeSettlementService } from '../src/exchange/provider-exchange-settlement.service';
 import { KoraPayoutsService } from '../src/kora/kora-payouts.service';
@@ -22,19 +23,33 @@ describe('Provider exchange financial integrity', () => {
   let paystack: { configured: boolean; request: jest.Mock };
   let kora: { request: jest.Mock };
   let withdrawals: GhsWithdrawalsService;
+  let approval: PaystackTransferApprovalService;
   let rateLookup: { getRate: jest.Mock; assertQuoteSafe: jest.Mock };
   let verification: Record<string, unknown>;
-  const config = new ConfigService({
+  const settings = {
     BANK_ACCOUNT_ENCRYPTION_KEY: 'synthetic-test-secret',
     PAYSTACK_EXCHANGE_USE_CASE_APPROVED: true,
+    KORA_EXCHANGE_USE_CASE_APPROVED: true,
+    KORA_GHS_ENABLED: true,
+    WITHDRAWALS_ENABLED: false,
+    PAYSTACK_TRANSFER_APPROVAL_ENABLED: false,
+    PAYSTACK_SECRET_KEY: 'sk_test_synthetic',
     KORA_GHS_DAILY_LIMIT: '10000',
     KORA_GHS_MONTHLY_LIMIT: '100000',
-  });
+    EXCHANGE_PILOT_DIRECTION: 'OFF',
+    EXCHANGE_PILOT_MAX_SOURCE_TOTAL: '0',
+  };
+  const config = new ConfigService(settings);
   beforeAll(async () => {
     db = createFinancialTestPrisma();
     await db.$connect();
   });
   beforeEach(async () => {
+    settings.EXCHANGE_PILOT_DIRECTION = 'OFF';
+    settings.EXCHANGE_PILOT_MAX_SOURCE_TOTAL = '0';
+    settings.PAYSTACK_EXCHANGE_USE_CASE_APPROVED = true;
+    settings.WITHDRAWALS_ENABLED = false;
+    settings.PAYSTACK_TRANSFER_APPROVAL_ENABLED = false;
     fixture = await createFinancialTransferFixture(db, {
       createPolicies: false,
     });
@@ -50,7 +65,11 @@ describe('Provider exchange financial integrity', () => {
               account_number: '0123456789',
             };
           if (path === '/transferrecipient')
-            return { recipient_code: 'RCP_synthetic' };
+            return {
+              recipient_code: 'RCP_synthetic',
+              currency: 'NGN',
+              details: { account_number: '0123456789', bank_code: '058' },
+            };
           if (path === '/transfer') return { status: 'pending' };
           if (path.startsWith('/transfer/verify/')) return verification;
           if (path === '/balance')
@@ -103,6 +122,7 @@ describe('Provider exchange financial integrity', () => {
       new KoraPayoutsService(kora as never, config),
       hold,
     );
+    approval = new PaystackTransferApprovalService(db as never, config, hold);
     settlement = new ProviderExchangeSettlementService(
       db as never,
       ledger,
@@ -111,6 +131,7 @@ describe('Provider exchange financial integrity', () => {
       config,
       capabilities as never,
       hold,
+      approval,
     );
   });
   afterEach(async () => {
@@ -119,6 +140,12 @@ describe('Provider exchange financial integrity', () => {
       where: { userId: { in: ids } },
     });
     const orderIds = orders.map((o) => o.id);
+    await db.auditLog.deleteMany({
+      where: {
+        targetType: 'ProviderExchangeOrder',
+        targetId: { in: orderIds },
+      },
+    });
     await db.exchangeDepositAllocation.deleteMany({
       where: { settlementId: { in: orderIds.map((id) => `kora-order:${id}`) } },
     });
@@ -160,6 +187,232 @@ describe('Provider exchange financial integrity', () => {
       destinationCode: '058',
       destinationNumber: '0123456789',
     });
+
+  function enablePilot(direction = 'GHS_TO_NGN', maxTotal = '10.10') {
+    settings.EXCHANGE_PILOT_DIRECTION = direction;
+    settings.EXCHANGE_PILOT_MAX_SOURCE_TOTAL = maxTotal;
+    settings.WITHDRAWALS_ENABLED = true;
+    settings.PAYSTACK_TRANSFER_APPROVAL_ENABLED = true;
+  }
+  const createWalletOrder = async () =>
+    service.create(
+      fixture.users.sender.id,
+      (await quote()).id,
+      '1234',
+      'wallet-pilot-test-key',
+    );
+
+  it('sends one pilot payout at the inclusive total limit and waits for independent confirmation', async () => {
+    enablePilot();
+    const order = await createWalletOrder();
+    expect(order).toMatchObject({ status: 'READY', autoReleasePending: true });
+    await Promise.all([
+      settlement.releasePilotOrders(),
+      settlement.releasePilotOrders(),
+    ]);
+    const current = await settlement.release(
+      order.id,
+      fixture.users.requesterAdmin.id,
+      'Release confirmed exchange',
+      'manual-pilot-replay',
+    );
+    expect(current).toMatchObject({
+      status: 'PROCESSING',
+      autoReleasePending: false,
+    });
+    expect(
+      paystack.request.mock.calls.filter(([, path]) => path === '/transfer'),
+    ).toHaveLength(1);
+    expect(
+      await db.transferAttempt.count({
+        where: { transactionId: order.transactionId },
+      }),
+    ).toBe(1);
+    expect(
+      await db.auditLog.findMany({
+        where: {
+          action: 'PROVIDER_EXCHANGE_PILOT_RELEASED',
+          targetId: order.id,
+        },
+      }),
+    ).toMatchObject([
+      { adminId: null, metadata: { maxTotal: '10.10', sourceCurrency: 'GHS' } },
+    ]);
+    expect(
+      (await walletBalance(db, fixture.users.sender.id, 'GHS')).toFixed(2),
+    ).toBe('989.90');
+    const payload = paystack.request.mock.calls.find(
+      ([, path]) => path === '/transfer',
+    )![2];
+    await expect(
+      approval.approve({ ...payload, amount: payload.amount + 1 }),
+    ).rejects.toThrow();
+    await expect(
+      approval.approve({ ...payload, recipient: 'RCP_different' }),
+    ).rejects.toThrow();
+    await expect(approval.approve(payload)).resolves.toEqual({
+      approved: true,
+    });
+    await expect(approval.approve(payload)).resolves.toEqual({
+      approved: true,
+    });
+    verification = {
+      reference: current.payoutReference,
+      status: 'success',
+      currency: 'NGN',
+      amount: 100000,
+      recipient: {
+        details: { account_number: '0123456789', bank_code: '058' },
+      },
+    };
+    await settlement.reconcile(current.payoutReference!);
+    await settlement.reconcile(current.payoutReference!);
+    await expect(approval.approve(payload)).rejects.toThrow();
+    expect((await service.get(fixture.users.sender.id, order.id)).status).toBe(
+      'SENT',
+    );
+    expect(
+      await db.exchangeTreasuryEntry.count({
+        where: { orderId: order.id, kind: 'DESTINATION_PAID' },
+      }),
+    ).toBe(1);
+  });
+
+  it('uses the same claim for a concurrent manual release and the pilot worker', async () => {
+    enablePilot();
+    const order = await createWalletOrder();
+    await Promise.all([
+      settlement.releasePilotOrders(),
+      settlement.release(
+        order.id,
+        fixture.users.requesterAdmin.id,
+        'Release confirmed exchange',
+        'manual-pilot-race-key',
+      ),
+    ]);
+    expect(
+      paystack.request.mock.calls.filter(([, path]) => path === '/transfer'),
+    ).toHaveLength(1);
+    expect(
+      await db.transferAttempt.count({
+        where: { transactionId: order.transactionId },
+      }),
+    ).toBe(1);
+  });
+
+  it.each([
+    ['OFF', '10.10'],
+    ['GHS_TO_NGN', '0'],
+    ['NGN_TO_GHS', '10.10'],
+    ['GHS_TO_NGN', '10.09'],
+  ])(
+    'keeps orders created with %s and cap %s manual even after a wider pilot opens',
+    async (direction, cap) => {
+      enablePilot(direction, cap);
+      const order = await createWalletOrder();
+      expect(order.autoReleasePending).toBe(false);
+      enablePilot();
+      await settlement.releasePilotOrders();
+      expect(
+        (await service.get(fixture.users.sender.id, order.id)).status,
+      ).toBe('READY');
+      expect(
+        paystack.request.mock.calls.some(([, path]) => path === '/balance'),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    'paused',
+    'lowered cap',
+    'expired quote',
+    'suspended customer',
+    'PIN reset hold',
+    'provider approval withdrawn',
+    'transfers disabled',
+    'callback disabled',
+    'insufficient payout fee',
+    'mismatched bank recipient',
+    'closed funding transaction',
+  ])(
+    'returns a reserved pilot order to admin review after %s without a second debit',
+    async (change) => {
+      enablePilot();
+      const order = await createWalletOrder();
+      const userId = fixture.users.sender.id;
+      if (change === 'paused') settings.EXCHANGE_PILOT_DIRECTION = 'OFF';
+      if (change === 'closed funding transaction')
+        await db.transaction.update({
+          where: { id: order.transactionId },
+          data: { status: 'FAILED' },
+        });
+      if (change === 'lowered cap')
+        settings.EXCHANGE_PILOT_MAX_SOURCE_TOTAL = '10.09';
+      if (change === 'expired quote')
+        await db.providerExchangeQuote.update({
+          where: { id: order.quote.id },
+          data: { expiresAt: new Date(0) },
+        });
+      if (change === 'suspended customer')
+        await db.user.update({
+          where: { id: userId },
+          data: { isSuspended: true },
+        });
+      if (change === 'PIN reset hold')
+        await db.transactionPinCredential.create({
+          data: {
+            userId,
+            salt: 'test',
+            hash: 'test',
+            iterations: 1,
+            resetHoldUntil: new Date(Date.now() + 60_000),
+          },
+        });
+      if (change === 'provider approval withdrawn')
+        settings.PAYSTACK_EXCHANGE_USE_CASE_APPROVED = false;
+      if (change === 'transfers disabled') settings.WITHDRAWALS_ENABLED = false;
+      if (change === 'callback disabled')
+        settings.PAYSTACK_TRANSFER_APPROVAL_ENABLED = false;
+      if (change === 'insufficient payout fee')
+        paystack.request.mockResolvedValueOnce([
+          { currency: 'NGN', balance: '100999' },
+        ]);
+      if (change === 'mismatched bank recipient')
+        paystack.request
+          .mockResolvedValueOnce([{ currency: 'NGN', balance: '101000' }])
+          .mockResolvedValueOnce({
+            recipient_code: 'RCP_synthetic',
+            currency: 'NGN',
+            details: { account_number: '9999999999', bank_code: '058' },
+          });
+      await settlement.releasePilotOrders();
+      await settlement.releasePilotOrders();
+      expect(await service.get(userId, order.id)).toMatchObject({
+        status: 'READY',
+        autoReleasePending: false,
+        payoutReference: null,
+      });
+      expect(
+        await db.auditLog.count({
+          where: {
+            action: 'PROVIDER_EXCHANGE_PILOT_DEFERRED',
+            targetId: order.id,
+          },
+        }),
+      ).toBe(1);
+      expect((await walletBalance(db, userId, 'GHS')).toFixed(2)).toBe(
+        '989.90',
+      );
+      expect(
+        await db.transferAttempt.count({
+          where: { transactionId: order.transactionId },
+        }),
+      ).toBe(0);
+      expect(
+        paystack.request.mock.calls.some(([, path]) => path === '/transfer'),
+      ).toBe(false);
+    },
+  );
   it('checks frozen provider terms inside the reservation transaction', async () => {
     const q = await quote();
     rateLookup.assertQuoteSafe.mockRejectedValueOnce(
@@ -341,23 +594,32 @@ describe('Provider exchange financial integrity', () => {
       }),
     ).toBe(1);
   });
-  it('does not refund a timeout, then compensates a verified failure exactly once', async () => {
+  it('keeps a pilot dispatch with a lost reply reserved, then compensates a verified failure exactly once', async () => {
+    enablePilot();
     const order = await service.create(
       fixture.users.sender.id,
       (await quote()).id,
       '1234',
       'synthetic-exchange-key',
     );
-    await settlement.release(
-      order.id,
-      fixture.users.requesterAdmin.id,
-      'Verified source funds; send payout',
-      'synthetic-release-key',
-    );
+    paystack.request
+      .mockResolvedValueOnce([{ currency: 'NGN', balance: '101000' }])
+      .mockResolvedValueOnce({
+        recipient_code: 'RCP_synthetic',
+        currency: 'NGN',
+        details: { account_number: '0123456789', bank_code: '058' },
+      })
+      .mockRejectedValueOnce(new Error('lost transfer reply'));
+    await settlement.releasePilotOrders();
+    await settlement.releasePilotOrders();
+    expect(
+      paystack.request.mock.calls.filter(([, path]) => path === '/transfer'),
+    ).toHaveLength(1);
     const row = await db.providerExchangeOrder.findUniqueOrThrow({
       where: { id: order.id },
     });
     await expect(settlement.reconcile(row.payoutReference!)).rejects.toThrow();
+    expect(row.status).toBe('PROCESSING');
     expect(
       (await walletBalance(db, fixture.users.sender.id, 'GHS')).toFixed(2),
     ).toBe('989.90');
@@ -465,6 +727,7 @@ describe('Provider exchange financial integrity', () => {
     ).toBe('1000.00');
   });
   it('funds a direct external MoMo order once without crediting its wallet', async () => {
+    enablePilot();
     const q = await service.quote(fixture.users.sender.id, {
       sourceCurrency: 'GHS',
       fundingSource: 'EXTERNAL',
@@ -514,6 +777,11 @@ describe('Provider exchange financial integrity', () => {
     );
     await collections.confirmCharge(providerReference);
     await collections.confirmCharge(providerReference);
+    await settlement.releasePilotOrders();
+    expect(order.autoReleasePending).toBe(false);
+    expect(
+      paystack.request.mock.calls.some(([, path]) => path === '/transfer'),
+    ).toBe(false);
     expect(
       (
         await db.providerExchangeOrder.findUniqueOrThrow({
@@ -557,6 +825,7 @@ describe('Provider exchange financial integrity', () => {
     ).toBe(0);
   });
   it('sends reverse-corridor cedis through Kora, never the Paystack transfer endpoint', async () => {
+    enablePilot('NGN_TO_GHS');
     const q = await service.quote(fixture.users.sender.id, {
       sourceCurrency: 'NGN',
       fundingSource: 'WALLET',
@@ -570,12 +839,8 @@ describe('Provider exchange financial integrity', () => {
       '1234',
       'synthetic-reverse-order',
     );
-    await settlement.release(
-      order.id,
-      fixture.users.requesterAdmin.id,
-      'Verified funds; release cedi payout',
-      'synthetic-reverse-send',
-    );
+    expect(order.autoReleasePending).toBe(true);
+    await settlement.releasePilotOrders();
     const record = await db.providerExchangeOrder.findUniqueOrThrow({
       where: { id: order.id },
     });

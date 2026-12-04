@@ -73,6 +73,13 @@ test("provider queue sends once and keeps Sending until confirmed, on a small sc
       expiresAt: new Date().toISOString(),
     },
   };
+  const pilot = {
+    ...order,
+    id: "44444444-4444-4444-8444-444444444444",
+    reference: "PX-pilot",
+    autoReleasePending: true,
+    quote: { ...order.quote, fundingSource: "WALLET", destinationName: "Pilot receiver" },
+  };
   await page.route("**/api/admin/exchange/provider/**", async (route) => {
     if (route.request().url().endsWith("/notifications"))
       return route.fulfill({ json: [notification] });
@@ -89,8 +96,7 @@ test("provider queue sends once and keeps Sending until confirmed, on a small sc
     const status = new URL(route.request().url()).searchParams.get("status");
     return route.fulfill({
       json: {
-        items:
-          !status || status === "ALL" || status === order.status ? [order] : [],
+        items: [order, pilot].filter((row) => !status || status === "ALL" || status === row.status),
         nextCursor: null,
         counts: { [order.status]: 1 },
       },
@@ -126,6 +132,8 @@ test("provider queue sends once and keeps Sending until confirmed, on a small sc
   await expect(
     page.getByRole("heading", { name: "Exchange payments", exact: true }),
   ).toBeVisible();
+  await expect(page.getByText("Queued for automatic payout", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Release manually" })).toBeVisible();
   await page.screenshot({
     path: "output/playwright/kora-admin-mobile.png",
     fullPage: true,

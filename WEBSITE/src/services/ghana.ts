@@ -24,6 +24,7 @@ export type ProviderExchangeOrder = {
   reference: string;
   status: string;
   fundedAt: string | null;
+  autoReleasePending?: boolean;
   payoutReference: string | null;
   reason: string | null;
   createdAt: string;

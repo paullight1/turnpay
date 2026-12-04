@@ -53,12 +53,15 @@ export async function fundExchangeOrder(
     where: { id: orderId },
     include: { quote: true },
   });
+  const fundedAt = new Date();
+  const expired = order.quote.expiresAt <= fundedAt;
   const claimed = await tx.providerExchangeOrder.updateMany({
     where: { id: orderId, fundedAt: null, status: 'AWAITING_PAYMENT' },
     data: {
-      fundedAt: new Date(),
+      fundedAt,
       fundingReference: reference,
-      status: order.quote.expiresAt < new Date() ? 'NEEDS_REVIEW' : 'READY',
+      status: expired ? 'NEEDS_REVIEW' : 'READY',
+      ...(expired ? { autoReleasePending: false } : {}),
     },
   });
   if (claimed.count !== 1)
