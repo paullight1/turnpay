@@ -824,48 +824,86 @@ describe('Provider exchange financial integrity', () => {
       }),
     ).toBe(0);
   });
-  it('sends reverse-corridor cedis through Kora, never the Paystack transfer endpoint', async () => {
-    enablePilot('NGN_TO_GHS');
-    const q = await service.quote(fixture.users.sender.id, {
-      sourceCurrency: 'NGN',
-      fundingSource: 'WALLET',
-      amount: '10.00',
-      destinationCode: 'mtn-gh',
-      destinationNumber: '233241234567',
-    });
-    const order = await service.create(
-      fixture.users.sender.id,
-      q.id,
-      '1234',
-      'synthetic-reverse-order',
-    );
-    expect(order.autoReleasePending).toBe(true);
-    await settlement.releasePilotOrders();
-    const record = await db.providerExchangeOrder.findUniqueOrThrow({
-      where: { id: order.id },
-    });
-    expect(
-      kora.request.mock.calls.filter(
-        ([, path]) => path === '/transactions/disburse',
-      ),
-    ).toHaveLength(1);
-    expect(
-      paystack.request.mock.calls.filter(([, path]) => path === '/transfer'),
-    ).toHaveLength(0);
-    verification = {
-      reference: record.payoutReference,
-      currency: 'GHS',
-      amount: q.targetAmount,
-      status: 'success',
-      mobile_money: { mobile_number: '233241234567', operator: 'mtn-gh' },
-    };
-    await settlement.reconcile(record.payoutReference!);
-    expect(
-      (
-        await db.providerExchangeOrder.findUniqueOrThrow({
-          where: { id: order.id },
-        })
-      ).status,
-    ).toBe('SENT');
-  });
+  it.each(['manual', 'pilot'] as const)(
+    'sends one naira-to-cedis exchange through Kora with %s release',
+    async (mode) => {
+      if (mode === 'pilot') enablePilot('NGN_TO_GHS', '505.00');
+      rateLookup.getRate.mockResolvedValue({
+        rate: 0.01,
+        markup: 0,
+        isStale: false,
+      });
+      const sender = fixture.users.sender.id;
+      const startingBalance = await walletBalance(db, sender, 'NGN');
+      const q = await service.quote(fixture.users.sender.id, {
+        sourceCurrency: 'NGN',
+        fundingSource: 'WALLET',
+        amount: '500.00',
+        destinationCode: 'mtn-gh',
+        destinationNumber: '233241234567',
+      });
+      const order = await service.create(
+        fixture.users.sender.id,
+        q.id,
+        '1234',
+        'synthetic-reverse-order',
+      );
+      expect(q).toMatchObject({
+        total: '505.00',
+        fee: '5.00',
+        targetAmount: '5.00',
+      });
+      expect(order.autoReleasePending).toBe(mode === 'pilot');
+      await settlement.releasePilotOrders();
+      if (mode === 'manual') {
+        expect(
+          await db.providerExchangeOrder.findUniqueOrThrow({
+            where: { id: order.id },
+          }),
+        ).toMatchObject({ status: 'READY', payoutReference: null });
+        expect(
+          kora.request.mock.calls.filter(
+            ([, path]) => path === '/transactions/disburse',
+          ),
+        ).toHaveLength(0);
+        await settlement.release(
+          order.id,
+          fixture.users.requesterAdmin.id,
+          'Release funded test exchange',
+          'test-manual-release',
+        );
+      }
+      const record = await db.providerExchangeOrder.findUniqueOrThrow({
+        where: { id: order.id },
+      });
+      expect(
+        kora.request.mock.calls.filter(
+          ([, path]) => path === '/transactions/disburse',
+        ),
+      ).toHaveLength(1);
+      expect(
+        paystack.request.mock.calls.filter(([, path]) => path === '/transfer'),
+      ).toHaveLength(0);
+      verification = {
+        reference: record.payoutReference,
+        currency: 'GHS',
+        amount: q.targetAmount,
+        status: 'success',
+        mobile_money: { mobile_number: '233241234567', operator: 'mtn-gh' },
+      };
+      await settlement.reconcile(record.payoutReference!);
+      expect(
+        (
+          await db.providerExchangeOrder.findUniqueOrThrow({
+            where: { id: order.id },
+          })
+        ).status,
+      ).toBe('SENT');
+      expect(
+        startingBalance
+          .minus(await walletBalance(db, sender, 'NGN'))
+          .toFixed(2),
+      ).toBe('505.00');
+    },
+  );
 });
