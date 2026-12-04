@@ -25,6 +25,7 @@ import {
   serialMoney,
 } from '../kora/kora.policy';
 import { reserveCurrencyLimit } from '../kora/kora-limits';
+import { listPaystackBanks } from '../paystack/list-paystack-banks';
 import { PaystackClient } from '../paystack/paystack.client';
 import {
   configuredExchangePilot,
@@ -55,7 +56,8 @@ export function quoteView(
     total: q.total.toFixed(2),
     rate: q.rate.toFixed(6),
     targetAmount: q.targetAmount.toFixed(2),
-    destinationType: q.destinationType,
+    destinationType:
+      q.destinationType === 'KORA_NUBAN' ? 'BANK' : q.destinationType,
     destinationCode: q.destinationCode,
     destinationName: q.destinationName,
     destinationMasked: q.destinationMasked,
@@ -100,8 +102,9 @@ export class ProviderExchangeService {
   enabled() {
     return (
       this.capabilities.get().exchange &&
-      this.config.get('PAYSTACK_EXCHANGE_USE_CASE_APPROVED') === true &&
-      this.paystack.configured
+      (this.config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') === 'KORA' ||
+        (this.config.get('PAYSTACK_EXCHANGE_USE_CASE_APPROVED') === true &&
+          this.paystack.configured))
     );
   }
   private requireEnabled() {
@@ -184,6 +187,16 @@ export class ProviderExchangeService {
     });
     return quoteView(row);
   }
+  async banks() {
+    this.requireEnabled();
+    if (this.config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') === 'KORA') {
+      const rows = await this.kora.request<
+        Array<{ code: string; name: string }>
+      >('GET', '/misc/banks', undefined, { countryCode: 'NG' });
+      return rows.map(({ code, name }) => ({ code, name }));
+    }
+    return listPaystackBanks(this.paystack);
+  }
   async resolveDestination(
     currency: 'GHS' | 'NGN',
     code: string,
@@ -195,14 +208,30 @@ export class ProviderExchangeService {
         throw new BadRequestException(
           'Check the Nigerian bank and account number',
         );
-      const data = await this.paystack.request<{
-        account_name: string;
-        account_number: string;
-      }>('GET', '/bank/resolve', undefined, {
-        account_number: number,
-        bank_code: code,
-      });
-      if (data.account_number !== number || !data.account_name?.trim())
+      const useKora =
+        this.config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') === 'KORA';
+      const data = useKora
+        ? await this.kora.request<{
+            account_name: string;
+            account_number: string;
+            bank_code: string;
+          }>('POST', '/misc/banks/resolve', {
+            bank: code,
+            account: number,
+            currency: 'NGN',
+          })
+        : await this.paystack.request<{
+            account_name: string;
+            account_number: string;
+          }>('GET', '/bank/resolve', undefined, {
+            account_number: number,
+            bank_code: code,
+          });
+      if (
+        (useKora && (!('bank_code' in data) || data.bank_code !== code)) ||
+        data.account_number !== number ||
+        !data.account_name?.trim()
+      )
         throw new BadRequestException('The bank account could not be verified');
       name = data.account_name.trim();
     } else {
@@ -230,7 +259,12 @@ export class ProviderExchangeService {
         );
     }
     return {
-      destinationType: currency === 'NGN' ? 'BANK' : 'MOMO',
+      destinationType:
+        currency === 'GHS'
+          ? 'MOMO'
+          : this.config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') === 'KORA'
+            ? 'KORA_NUBAN'
+            : 'BANK',
       destinationCode: code,
       destinationName: name,
       destinationEncrypted: encryptSensitiveValue(
@@ -347,6 +381,14 @@ export class ProviderExchangeService {
           throw new ConflictException(
             'This quote expired. Review a new quote before paying.',
           );
+        if (
+          q.targetCurrency === 'NGN' &&
+          (q.destinationType === 'KORA_NUBAN') !==
+            (this.config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') === 'KORA')
+        )
+          throw new ConflictException(
+            'The payout provider changed. Review a new quote before paying.',
+          );
         await this.rates.assertQuoteSafe(
           tx,
           q.sourceCurrency,
@@ -393,7 +435,7 @@ export class ProviderExchangeService {
             transactionId: transaction.id,
             createKeyHash: keyHash,
             autoReleasePending: isPilotQuote(
-              configuredExchangePilot(this.config),
+              configuredExchangePilot(this.config, q),
               q,
             ),
           },

@@ -5,8 +5,23 @@ import * as Joi from 'joi';
 const flag = () => Joi.boolean().truthy('true').falsy('false').default(false);
 export const koraConfigurationFields = {
   EXCHANGE_PILOT_DIRECTION: Joi.string()
-    .valid('OFF', 'NGN_TO_GHS', 'GHS_TO_NGN')
+    .valid('OFF', 'NGN_TO_GHS', 'GHS_TO_NGN', 'BOTH')
     .default('OFF'),
+  EXCHANGE_NGN_PAYOUT_PROVIDER: Joi.string()
+    .valid('PAYSTACK', 'KORA')
+    .default('PAYSTACK'),
+  KORA_EXCHANGE_PAYOUT_MODE: Joi.string()
+    .valid('REGULAR', 'REMITTANCE')
+    .default('REGULAR'),
+  KORA_NGN_PAYOUT_FEE_BUFFER: Joi.string()
+    .pattern(/^\d{1,13}(\.\d{1,2})?$/)
+    .default('0'),
+  EXCHANGE_PILOT_MAX_GHS_TOTAL: Joi.string()
+    .pattern(/^\d{1,13}(\.\d{1,2})?$/)
+    .default('0'),
+  EXCHANGE_PILOT_MAX_NGN_TOTAL: Joi.string()
+    .pattern(/^\d{1,13}(\.\d{1,2})?$/)
+    .default('0'),
   EXCHANGE_PILOT_MAX_SOURCE_TOTAL: Joi.string()
     .pattern(/^\d{1,13}(\.\d{1,2})?$/)
     .default('0'),

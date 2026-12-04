@@ -48,6 +48,9 @@ export class ProviderExchangeController {
       ghana: this.capabilities.get(),
     };
   }
+  @Get('banks') banks() {
+    return this.exchange.banks();
+  }
   @Get('quotes/:id')
   getQuote(
     @CurrentUser() user: { userId: string },

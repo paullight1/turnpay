@@ -158,7 +158,7 @@ export class PaymentWebhookProcessorService {
             where: { payoutReference: event.providerReference },
           });
           return order
-            ? this.providerExchange.reconcile(event.providerReference)
+            ? this.providerExchange.reconcile(event.providerReference, 'KORA')
             : this.ghsWithdrawals.reconcile(event.providerReference);
         }
         return { ignored: true, reason: 'Unhandled Kora event' };
@@ -208,7 +208,10 @@ export class PaymentWebhookProcessorService {
           })
         : null;
       if (order)
-        return this.providerExchange!.reconcile(event.providerReference);
+        return this.providerExchange!.reconcile(
+          event.providerReference,
+          'PAYSTACK',
+        );
       return this.paymentService.processTransferWebhook({
         provider: 'paystack',
         eventType: event.eventType,

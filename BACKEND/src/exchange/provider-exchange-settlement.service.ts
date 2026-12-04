@@ -96,10 +96,7 @@ export class ProviderExchangeSettlementService {
   }
 
   private async releaseOrder(id: string, request: ReleaseRequest) {
-    if (
-      !this.capabilities.get().exchange ||
-      this.config.get('PAYSTACK_EXCHANGE_USE_CASE_APPROVED') !== true
-    )
+    if (!this.capabilities.get().exchange)
       throw new ServiceUnavailableException(
         'Exchange payouts are awaiting merchant activation',
       );
@@ -124,8 +121,23 @@ export class ProviderExchangeSettlementService {
         'Explicitly honor the original expired quote before sending',
       );
     const q = existing.quote;
+    const provider =
+      q.targetCurrency === 'GHS' || q.destinationType === 'KORA_NUBAN'
+        ? 'KORA'
+        : 'PAYSTACK';
+    const koraSelected =
+      this.config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') === 'KORA';
+    if (
+      (provider === 'PAYSTACK' || !koraSelected) &&
+      this.config.get('PAYSTACK_EXCHANGE_USE_CASE_APPROVED') !== true
+    )
+      throw new ServiceUnavailableException(
+        'Exchange payouts are awaiting merchant activation',
+      );
+    if (q.destinationType === 'KORA_NUBAN' && !koraSelected)
+      throw new ServiceUnavailableException('Kora naira payouts are disabled');
     const pilot =
-      request.kind === 'pilot' ? configuredExchangePilot(this.config) : null;
+      request.kind === 'pilot' ? configuredExchangePilot(this.config, q) : null;
     if (
       request.kind === 'pilot' &&
       (!existing.autoReleasePending ||
@@ -134,21 +146,26 @@ export class ProviderExchangeSettlementService {
         !isPilotQuote(pilot, q))
     )
       throw new ConflictException('This exchange requires manual release');
-    const buffer =
-      q.targetCurrency === 'GHS'
-        ? new Decimal(
-            this.config.get<string>('KORA_GHS_PAYOUT_FEE_BUFFER', '0'),
-          )
-        : new Decimal(0);
-    if (
-      q.targetCurrency === 'GHS' &&
-      (!this.capabilities.get().momoPayouts ||
-        (await this.kora.balance()).lt(q.targetAmount.plus(buffer)))
-    )
-      throw new ServiceUnavailableException(
-        'Add funds to the Ghana payout balance, then retry this order',
+    if (provider === 'KORA') {
+      if (q.targetCurrency === 'GHS' && !this.capabilities.get().momoPayouts)
+        throw new ServiceUnavailableException(
+          'Ghana MoMo payouts are disabled',
+        );
+      const buffer = new Decimal(
+        this.config.get<string>(
+          `KORA_${q.targetCurrency}_PAYOUT_FEE_BUFFER`,
+          '0',
+        ),
       );
-    if (q.targetCurrency === 'NGN') {
+      if (
+        (await this.kora.balance(q.targetCurrency)).lt(
+          q.targetAmount.plus(buffer),
+        )
+      )
+        throw new ServiceUnavailableException(
+          'Add funds to the payout balance, then retry this order',
+        );
+    } else {
       const balances = await this.paystack.request<
         Array<{ currency: string; balance: number | string }>
       >('GET', '/balance');
@@ -170,7 +187,7 @@ export class ProviderExchangeSettlementService {
       request.kind === 'admin' ? request.reason : 'Wallet exchange pilot';
     // Recipient preparation moves no funds. A failure here leaves the order ready.
     const recipient =
-      q.targetCurrency === 'NGN'
+      provider === 'PAYSTACK'
         ? await this.paystack.request<{
             recipient_code: string;
             currency: string;
@@ -184,7 +201,7 @@ export class ProviderExchangeSettlementService {
           })
         : null;
     if (
-      q.targetCurrency === 'NGN' &&
+      provider === 'PAYSTACK' &&
       (!recipient?.recipient_code ||
         recipient.currency !== 'NGN' ||
         recipient.details?.account_number !== number ||
@@ -203,10 +220,18 @@ export class ProviderExchangeSettlementService {
           reason: 'TrustPay exchange payout',
         }
       : null;
-    const email = await serialMoney(this.prisma, async (tx) => {
+    const sender = await serialMoney(this.prisma, async (tx) => {
       if (request.kind === 'admin')
         await this.requireActiveAdmin(tx, request.adminId);
       const user = await eligibleKoraUser(tx, existing.userId);
+      if (
+        provider === 'KORA' &&
+        this.config.get('KORA_EXCHANGE_PAYOUT_MODE') === 'REMITTANCE' &&
+        !user.fullName?.trim()
+      )
+        throw new ConflictException(
+          'A verified sender name is required for this payout',
+        );
       const credential = await tx.transactionPinCredential.findUnique({
         where: { userId: existing.userId },
       });
@@ -217,7 +242,7 @@ export class ProviderExchangeSettlementService {
           operation: 'EXCHANGE',
           userId: user.id,
           currency: q.targetCurrency,
-          provider: q.targetCurrency === 'GHS' ? 'KORA' : 'PAYSTACK',
+          provider,
           reference,
         },
         tx,
@@ -288,7 +313,7 @@ export class ProviderExchangeSettlementService {
       await tx.transferAttempt.create({
         data: {
           transactionId: existing.transactionId,
-          provider: q.targetCurrency === 'GHS' ? 'KORA' : 'PAYSTACK',
+          provider,
           providerReference: reference,
           providerStatus: 'RESERVED',
           metadata: {
@@ -324,28 +349,30 @@ export class ProviderExchangeSettlementService {
               : {},
         },
       });
-      return user.email;
+      return { email: user.email, name: user.fullName };
     });
-    if (email !== null) {
+    if (sender !== null) {
       // Persist dispatch before HTTP; after uncertainty only provider requery may settle it.
       await this.prisma.transferAttempt.update({
         where: {
           provider_providerReference: {
-            provider: q.targetCurrency === 'GHS' ? 'KORA' : 'PAYSTACK',
+            provider,
             providerReference: reference,
           },
         },
         data: { providerStatus: 'DISPATCHING', status: 'PROCESSING' },
       });
       try {
-        if (q.targetCurrency === 'GHS')
-          await this.kora.sendMomo({
+        if (provider === 'KORA')
+          await this.kora.sendExchange({
             reference,
             amount: q.targetAmount,
             number,
-            operator: q.destinationCode,
+            code: q.destinationCode,
+            currency: q.targetCurrency,
             name: q.destinationName,
-            email,
+            senderName: sender.name,
+            email: sender.email,
           });
         else if (bankTransfer)
           await this.paystack.request('POST', '/transfer', bankTransfer);
@@ -406,7 +433,7 @@ export class ProviderExchangeSettlementService {
       }
     }
   }
-  async reconcile(reference: string) {
+  async reconcile(reference: string, eventProvider?: 'KORA' | 'PAYSTACK') {
     const order = await this.prisma.providerExchangeOrder.findUnique({
       where: { payoutReference: reference },
       include: orderInclude,
@@ -417,6 +444,24 @@ export class ProviderExchangeSettlementService {
       q.destinationEncrypted,
       this.config.get('BANK_ACCOUNT_ENCRYPTION_KEY'),
     );
+    const attempt = await this.prisma.transferAttempt.findFirstOrThrow({
+      where: {
+        transactionId: order.transactionId,
+        providerReference: reference,
+      },
+      select: { provider: true },
+    });
+    const provider = attempt.provider;
+    if (eventProvider && eventProvider !== provider) return { ignored: true };
+    if (
+      provider !==
+      (q.targetCurrency === 'GHS' || q.destinationType === 'KORA_NUBAN'
+        ? 'KORA'
+        : 'PAYSTACK')
+    )
+      throw new ConflictException(
+        'Payout provider does not match the original exchange',
+      );
     let status: string;
     if (q.targetCurrency === 'GHS')
       status = await this.kora.verify(reference, {
@@ -424,6 +469,13 @@ export class ProviderExchangeSettlementService {
         number,
         operator: q.destinationCode,
       });
+    else if (provider === 'KORA')
+      status = await this.kora.verifyBank(
+        reference,
+        q.targetAmount,
+        number,
+        q.destinationCode,
+      );
     else {
       const data = await this.paystack.request<Record<string, unknown>>(
         'GET',
@@ -518,7 +570,7 @@ export class ProviderExchangeSettlementService {
       await tx.transferAttempt.update({
         where: {
           provider_providerReference: {
-            provider: q.targetCurrency === 'GHS' ? 'KORA' : 'PAYSTACK',
+            provider,
             providerReference: reference,
           },
         },
