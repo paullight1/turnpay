@@ -22,7 +22,11 @@ import { decryptSensitiveValue } from '../common/utils/encryption';
 import { asRecord, providerText } from '../kora/kora.client';
 import { eligibleKoraUser, serialMoney } from '../kora/kora.policy';
 import { reserveCurrencyLimit } from '../kora/kora-limits';
-import { orderInclude, orderView } from './provider-exchange.service';
+import {
+  type FundedOrder,
+  orderInclude,
+  orderView,
+} from './provider-exchange.service';
 import {
   configuredExchangePilot,
   isPilotQuote,
@@ -37,6 +41,22 @@ type ReleaseRequest =
       audit?: RequestAuditContext;
     }
   | { kind: 'pilot' };
+
+function payoutProvider(q: FundedOrder['quote']) {
+  if (
+    q.sourceCurrency === 'NGN' &&
+    q.targetCurrency === 'GHS' &&
+    q.destinationType === 'MOMO'
+  )
+    return 'KORA';
+  if (q.sourceCurrency === 'GHS' && q.targetCurrency === 'NGN') {
+    if (q.destinationType === 'KORA_NUBAN') return 'KORA';
+    if (q.destinationType === 'BANK') return 'PAYSTACK';
+  }
+  throw new ConflictException(
+    'Exchange payout destination needs reconciliation',
+  );
+}
 
 // Treasury headroom only. The customer's price is already frozen in the quote.
 // https://support.paystack.com/en/articles/2130370
@@ -96,16 +116,16 @@ export class ProviderExchangeSettlementService {
   }
 
   private async releaseOrder(id: string, request: ReleaseRequest) {
-    if (!this.capabilities.get().exchange)
-      throw new ServiceUnavailableException(
-        'Exchange payouts are awaiting merchant activation',
-      );
     const existing = await this.prisma.providerExchangeOrder.findUnique({
       where: { id },
       include: orderInclude,
     });
     if (!existing) throw new NotFoundException('Exchange not found');
     if (existing.payoutReference) return orderView(existing);
+    if (!this.capabilities.get().exchange)
+      throw new ServiceUnavailableException(
+        'Exchange payouts are awaiting merchant activation',
+      );
     if (
       !existing.fundedAt ||
       !['READY', 'NEEDS_REVIEW'].includes(existing.status)
@@ -121,10 +141,7 @@ export class ProviderExchangeSettlementService {
         'Explicitly honor the original expired quote before sending',
       );
     const q = existing.quote;
-    const provider =
-      q.targetCurrency === 'GHS' || q.destinationType === 'KORA_NUBAN'
-        ? 'KORA'
-        : 'PAYSTACK';
+    const provider = payoutProvider(q);
     const koraSelected =
       this.config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') === 'KORA';
     if (
@@ -247,35 +264,76 @@ export class ProviderExchangeSettlementService {
         },
         tx,
       );
+      const walletFunded = q.fundingSource === 'WALLET';
+      if (!walletFunded) {
+        const allocation = await tx.exchangeDepositAllocation.findUnique({
+          where: { settlementId: `kora-order:${id}` },
+        });
+        if (
+          q.fundingSource !== 'EXTERNAL' ||
+          q.sourceCurrency !== 'GHS' ||
+          !allocation ||
+          allocation.reference !==
+            existing.fundingReference?.trim().toUpperCase() ||
+          !allocation.amount.eq(q.total) ||
+          !existing.collectionIntent?.providerReference ||
+          existing.fundingReference !==
+            `KORA:${existing.collectionIntent.providerReference}`
+        )
+          throw new ConflictException(
+            'Exchange funding needs reconciliation before payout',
+          );
+      }
       const update = await tx.providerExchangeOrder.updateMany({
         where: {
           id,
           payoutReference: null,
           fundedAt: { not: null },
           status: existing.status,
-          ...(pilot
-            ? {
-                autoReleasePending: true,
-                fundingReference: `WALLET:PX-${q.id}`,
-                transaction: {
-                  type: 'EXCHANGE',
-                  status: 'PENDING',
-                  userId: existing.userId,
-                  reference: `PX-${q.id}`,
-                  currency: q.sourceCurrency,
-                  amount: q.amount,
-                  fee: q.fee,
+          fundingReference: walletFunded
+            ? `WALLET:PX-${q.id}`
+            : existing.fundingReference,
+          userId: q.userId,
+          transaction: {
+            type: 'EXCHANGE',
+            status: 'PENDING',
+            userId: q.userId,
+            reference: `PX-${q.id}`,
+            currency: q.sourceCurrency,
+            amount: q.amount,
+            fee: q.fee,
+            ...(walletFunded
+              ? {
                   ledgerEntries: {
                     some: {
                       source: 'EXCHANGE_PROVIDER_RESERVATION',
                       direction: 'DEBIT',
+                      reference: `PX-${q.id}`,
                       currency: q.sourceCurrency,
                       amount: q.total,
-                      wallet: { userId: existing.userId },
+                      wallet: { userId: q.userId, currency: q.sourceCurrency },
                     },
                     none: { source: 'EXCHANGE_PROVIDER_REVERSAL' },
                   },
+                }
+              : {}),
+          },
+          ...(!walletFunded
+            ? {
+                collectionIntent: {
+                  purpose: 'EXCHANGE',
+                  status: 'SUCCESS',
+                  userId: q.userId,
+                  currency: q.sourceCurrency,
+                  amount: q.total,
+                  providerReference:
+                    existing.collectionIntent!.providerReference,
                 },
+              }
+            : {}),
+          ...(pilot
+            ? {
+                autoReleasePending: true,
                 quote: {
                   fundingSource: 'WALLET',
                   cancelledAt: null,
@@ -296,9 +354,13 @@ export class ProviderExchangeSettlementService {
         },
       });
       if (!update.count) {
-        if (request.kind === 'pilot')
+        const current = await tx.providerExchangeOrder.findUniqueOrThrow({
+          where: { id },
+          select: { payoutReference: true },
+        });
+        if (!current.payoutReference)
           throw new ConflictException(
-            'Automatic release is no longer available',
+            'Exchange funding or release eligibility changed. Review the order before paying.',
           );
         return null;
       }
@@ -453,12 +515,7 @@ export class ProviderExchangeSettlementService {
     });
     const provider = attempt.provider;
     if (eventProvider && eventProvider !== provider) return { ignored: true };
-    if (
-      provider !==
-      (q.targetCurrency === 'GHS' || q.destinationType === 'KORA_NUBAN'
-        ? 'KORA'
-        : 'PAYSTACK')
-    )
+    if (provider !== payoutProvider(q))
       throw new ConflictException(
         'Payout provider does not match the original exchange',
       );

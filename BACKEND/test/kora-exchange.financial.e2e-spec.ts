@@ -104,7 +104,11 @@ describe('Provider exchange financial integrity', () => {
           if (path === '/misc/mobile-money')
             return [{ slug: 'mtn-gh', code: '0004', name: 'MTN Ghana' }];
           if (path === '/misc/mobile-money/resolve')
-            return { account_name: 'Verified Receiver' };
+            return {
+              account_name: 'Verified Receiver',
+              phone_number: '233241234567',
+              mobile_money_code: '0004',
+            };
           if (path === '/balances')
             return {
               GHS: { available_balance: '100000.00' },
@@ -135,6 +139,7 @@ describe('Provider exchange financial integrity', () => {
       kora as never,
       paystack as never,
       hold,
+      new KoraPayoutsService(kora as never, config),
     );
     withdrawals = new GhsWithdrawalsService(
       db as never,
@@ -384,6 +389,21 @@ describe('Provider exchange financial integrity', () => {
       bank_code: '058',
       account_number: '0123456789',
     };
+    verification.destination = {
+      bank_account: { bank: '058', account: '9999999999' },
+    };
+    await expect(settlement.reconcile(ref)).rejects.toThrow('destination');
+    delete verification.destination;
+    verification.bank_account = {
+      bank: '035',
+      bank_code: '058',
+      account_number: '0123456789',
+    };
+    await expect(settlement.reconcile(ref)).rejects.toThrow('destination');
+    verification.bank_account = {
+      bank_code: '058',
+      account_number: '0123456789',
+    };
     await settlement.reconcile(ref, 'KORA');
     await settlement.reconcile(ref);
     expect((await service.get(fixture.users.sender.id, order.id)).status).toBe(
@@ -461,6 +481,140 @@ describe('Provider exchange financial integrity', () => {
     ).toBe('1000.00');
   });
 
+  it.each(['closed transaction', 'missing wallet reservation'])(
+    'blocks manual release with %s',
+    async (problem) => {
+      settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
+      const order = await createWalletOrder();
+      if (problem === 'closed transaction')
+        await db.transaction.update({
+          where: { id: order.transactionId },
+          data: { status: 'FAILED' },
+        });
+      else
+        await db.ledgerEntry.updateMany({
+          where: {
+            transactionId: order.transactionId,
+            source: 'EXCHANGE_PROVIDER_RESERVATION',
+          },
+          data: { reference: 'unrelated-test-reservation' },
+        });
+      await expect(
+        settlement.release(
+          order.id,
+          fixture.users.requesterAdmin.id,
+          'Review the wallet funding',
+          'manual-review-funding-key',
+        ),
+      ).rejects.toThrow('Review the order');
+      expect(
+        await service.get(fixture.users.sender.id, order.id),
+      ).toMatchObject({ status: 'READY', payoutReference: null });
+      expect(
+        await db.transferAttempt.count({
+          where: { transactionId: order.transactionId },
+        }),
+      ).toBe(0);
+      expect(
+        kora.request.mock.calls.some(([, path]) => path.includes('/disburse')),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    ['233241234568', '0004'],
+    ['233241234567', '0002'],
+    [undefined, undefined],
+  ])(
+    'requires the resolved Ghana phone and network to match before quoting (%s, %s)',
+    async (phone, network) => {
+      kora.request
+        .mockResolvedValueOnce([{ slug: 'mtn-gh', code: '0004' }])
+        .mockResolvedValueOnce({
+          account_name: 'Verified Receiver',
+          phone_number: phone,
+          mobile_money_code: network,
+        });
+      await expect(
+        service.quote(fixture.users.sender.id, {
+          sourceCurrency: 'NGN',
+          fundingSource: 'WALLET',
+          amount: '10',
+          destinationCode: 'mtn-gh',
+          destinationNumber: '233241234567',
+        }),
+      ).rejects.toThrow('recipient');
+      expect(
+        await db.providerExchangeQuote.count({
+          where: { userId: fixture.users.sender.id },
+        }),
+      ).toBe(0);
+    },
+  );
+
+  it('recovers a funded order by its original key while new exchange creation is paused', async () => {
+    const order = await createWalletOrder();
+    settings.PAYSTACK_EXCHANGE_USE_CASE_APPROVED = false;
+    await expect(
+      service.create(
+        fixture.users.sender.id,
+        order.quote.id,
+        '1234',
+        'wallet-pilot-test-key',
+      ),
+    ).resolves.toMatchObject({ id: order.id });
+    expect(
+      (await walletBalance(db, fixture.users.sender.id, 'GHS')).toFixed(2),
+    ).toBe('989.90');
+    await expect(quote()).rejects.toThrow('activation');
+  });
+
+  it.each([
+    ['min', '11'],
+    ['max', '9.99'],
+  ])(
+    'checks operator %s against the cedi payout before funding',
+    async (field, limit) => {
+      rateLookup.getRate.mockResolvedValue({
+        rate: 0.01,
+        markup: 0,
+        isStale: false,
+      });
+      kora.request.mockResolvedValueOnce([
+        { slug: 'mtn-gh', code: '0004', [field]: limit },
+      ]);
+      await expect(
+        service.quote(fixture.users.sender.id, {
+          sourceCurrency: 'NGN',
+          fundingSource: 'WALLET',
+          amount: '1000',
+          destinationCode: 'mtn-gh',
+          destinationNumber: '233241234567',
+        }),
+      ).rejects.toThrow('mobile network');
+      expect(kora.request).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('refuses an unrecognized frozen bank route before contacting either provider', async () => {
+    settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
+    const order = await createWalletOrder();
+    await db.providerExchangeQuote.update({
+      where: { id: order.quote.id },
+      data: { destinationType: 'UNRECOGNIZED' },
+    });
+    kora.request.mockClear();
+    await expect(
+      settlement.release(
+        order.id,
+        fixture.users.requesterAdmin.id,
+        'Release the confirmed exchange',
+        'manual-route-review-key',
+      ),
+    ).rejects.toThrow('destination needs reconciliation');
+    expect(paystack.request).not.toHaveBeenCalled();
+    expect(kora.request).not.toHaveBeenCalled();
+  });
+
   // Explicit merchant acceptance only. Normal CI uses synthetic provider responses.
   const merchantTest =
     process.env.TRUSTPAY_RUN_KORA_SANDBOX === 'yes' ? it : it.skip;
@@ -488,15 +642,13 @@ describe('Provider exchange financial integrity', () => {
       settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
       settings.PAYSTACK_EXCHANGE_USE_CASE_APPROVED = false;
       settings.KORA_EXCHANGE_PAYOUT_MODE =
-        process.env.KORA_EXCHANGE_PAYOUT_MODE === 'REGULAR'
-          ? 'REGULAR'
-          : 'REMITTANCE';
+        process.env.KORA_EXCHANGE_PAYOUT_MODE ?? 'REGULAR';
       settings.EXCHANGE_PILOT_DIRECTION = 'BOTH';
-      settings.EXCHANGE_PILOT_MAX_GHS_TOTAL = '10.10';
+      settings.EXCHANGE_PILOT_MAX_GHS_TOTAL = '20.20';
       settings.EXCHANGE_PILOT_MAX_NGN_TOTAL = '505.00';
       const paysNaira = source === 'GHS';
       rateLookup.getRate.mockResolvedValue({
-        rate: paysNaira ? 100 : 0.01,
+        rate: paysNaira ? 50 : 0.02,
         markup: 0,
         isStale: false,
       });
@@ -504,7 +656,7 @@ describe('Provider exchange financial integrity', () => {
       const q = await service.quote(userId, {
         sourceCurrency: source,
         fundingSource: 'WALLET',
-        amount: paysNaira ? '10' : '500',
+        amount: paysNaira ? '20' : '500',
         destinationCode: paysNaira ? '033' : 'airtel-gh',
         destinationNumber: paysNaira ? '0000000000' : '233242426222',
       });
@@ -542,7 +694,7 @@ describe('Provider exchange financial integrity', () => {
         }),
       ).toBe(1);
       expect((await walletBalance(db, userId, source)).toFixed(2)).toBe(
-        paysNaira ? '989.90' : '495.00',
+        paysNaira ? '979.80' : '495.00',
       );
       expect(paystack.request).not.toHaveBeenCalled();
     },
@@ -1066,6 +1218,32 @@ describe('Provider exchange financial integrity', () => {
     expect(
       await db.paymentNotification.count({ where: { orderId: order.id } }),
     ).toBe(1);
+    const matchingAllocation =
+      await db.exchangeDepositAllocation.findUniqueOrThrow({
+        where: { settlementId: `kora-order:${order.id}` },
+      });
+    await db.exchangeDepositAllocation.update({
+      where: { reference: matchingAllocation.reference },
+      data: { amount: '9.99' },
+    });
+    const send = () =>
+      settlement.release(
+        order.id,
+        fixture.users.requesterAdmin.id,
+        'Release the confirmed MoMo payment',
+        'external-release-confirmed',
+      );
+    await expect(send()).rejects.toThrow('funding needs reconciliation');
+    expect(
+      await db.transferAttempt.count({
+        where: { transactionId: order.transactionId },
+      }),
+    ).toBe(0);
+    await db.exchangeDepositAllocation.update({
+      where: { reference: matchingAllocation.reference },
+      data: { amount: matchingAllocation.amount },
+    });
+    expect(await send()).toMatchObject({ status: 'PROCESSING' });
   });
   it('does not accept another owner or an expired quote', async () => {
     const q = await quote();
@@ -1168,6 +1346,17 @@ describe('Provider exchange financial integrity', () => {
         status: 'success',
         mobile_money: { mobile_number: '233241234567', operator: 'mtn-gh' },
       };
+      verification.destination = {
+        mobile_money: { operator: 'mtn-gh', mobile_number: '233241234567' },
+      };
+      verification.mobile_money = {
+        operator: 'mtn-gh',
+        mobile_number: '233241234568',
+      };
+      await expect(
+        settlement.reconcile(record.payoutReference!),
+      ).rejects.toThrow('destination');
+      delete verification.mobile_money;
       await settlement.reconcile(record.payoutReference!);
       expect(
         (
