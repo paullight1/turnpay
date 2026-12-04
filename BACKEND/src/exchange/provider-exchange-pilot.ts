@@ -10,22 +10,39 @@ export type ExchangePilot = {
 
 export function configuredExchangePilot(
   config: ConfigService,
+  quote: ProviderExchangeQuote,
 ): ExchangePilot | null {
   const direction = config.get<string>('EXCHANGE_PILOT_DIRECTION');
-  if (direction !== 'NGN_TO_GHS' && direction !== 'GHS_TO_NGN') return null;
+  const source = quote.sourceCurrency;
+  const route = source === 'GHS' ? 'GHS_TO_NGN' : 'NGN_TO_GHS';
+  if (direction !== route && direction !== 'BOTH') return null;
   if (
-    direction === 'GHS_TO_NGN' &&
-    (config.get('WITHDRAWALS_ENABLED') !== true ||
-      config.get('PAYSTACK_TRANSFER_APPROVAL_ENABLED') !== true)
+    direction === 'BOTH' &&
+    config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') !== 'KORA'
   )
     return null;
-  const limit = config.get<string>('EXCHANGE_PILOT_MAX_SOURCE_TOTAL', '0');
+  if (quote.targetCurrency === 'NGN') {
+    const usesKora = quote.destinationType === 'KORA_NUBAN';
+    const selectedKora = config.get('EXCHANGE_NGN_PAYOUT_PROVIDER') === 'KORA';
+    if (usesKora !== selectedKora) return null;
+    if (
+      !usesKora &&
+      (direction === 'BOTH' ||
+        config.get('WITHDRAWALS_ENABLED') !== true ||
+        config.get('PAYSTACK_TRANSFER_APPROVAL_ENABLED') !== true)
+    )
+      return null;
+  }
+  const limit =
+    direction === 'BOTH'
+      ? config.get<string>(`EXCHANGE_PILOT_MAX_${source}_TOTAL`, '0')
+      : config.get<string>('EXCHANGE_PILOT_MAX_SOURCE_TOTAL', '0');
   if (!/^\d{1,13}(\.\d{1,2})?$/.test(limit)) return null;
   const maxTotal = new Decimal(limit);
   if (maxTotal.lte(0)) return null;
   return {
-    sourceCurrency: direction === 'NGN_TO_GHS' ? 'NGN' : 'GHS',
-    targetCurrency: direction === 'NGN_TO_GHS' ? 'GHS' : 'NGN',
+    sourceCurrency: source,
+    targetCurrency: source === 'NGN' ? 'GHS' : 'NGN',
     maxTotal,
   };
 }

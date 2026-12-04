@@ -1,3 +1,5 @@
+import { HttpService } from '@nestjs/axios';
+import { KoraClient } from '../src/kora/kora.client';
 import { KoraCollectionsService } from '../src/kora/kora-collections.service';
 import { GhsWithdrawalsService } from '../src/kora/ghs-withdrawals.service';
 import { PrismaClient } from '@prisma/client';
@@ -36,6 +38,11 @@ describe('Provider exchange financial integrity', () => {
     PAYSTACK_SECRET_KEY: 'sk_test_synthetic',
     KORA_GHS_DAILY_LIMIT: '10000',
     KORA_GHS_MONTHLY_LIMIT: '100000',
+    EXCHANGE_NGN_PAYOUT_PROVIDER: 'PAYSTACK',
+    KORA_EXCHANGE_PAYOUT_MODE: 'REGULAR',
+    KORA_NGN_PAYOUT_FEE_BUFFER: '0',
+    EXCHANGE_PILOT_MAX_GHS_TOTAL: '0',
+    EXCHANGE_PILOT_MAX_NGN_TOTAL: '0',
     EXCHANGE_PILOT_DIRECTION: 'OFF',
     EXCHANGE_PILOT_MAX_SOURCE_TOTAL: '0',
   };
@@ -45,6 +52,11 @@ describe('Provider exchange financial integrity', () => {
     await db.$connect();
   });
   beforeEach(async () => {
+    settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'PAYSTACK';
+    settings.KORA_NGN_PAYOUT_FEE_BUFFER = '0';
+    settings.KORA_EXCHANGE_PAYOUT_MODE = 'REGULAR';
+    settings.EXCHANGE_PILOT_MAX_GHS_TOTAL = '0';
+    settings.EXCHANGE_PILOT_MAX_NGN_TOTAL = '0';
     settings.EXCHANGE_PILOT_DIRECTION = 'OFF';
     settings.EXCHANGE_PILOT_MAX_SOURCE_TOTAL = '0';
     settings.PAYSTACK_EXCHANGE_USE_CASE_APPROVED = true;
@@ -81,12 +93,23 @@ describe('Provider exchange financial integrity', () => {
       request: jest
         .fn()
         .mockImplementation(async (_method: string, path: string) => {
+          if (path === '/misc/banks')
+            return [{ name: 'Test Bank', code: '058' }];
+          if (path === '/misc/banks/resolve')
+            return {
+              bank_code: '058',
+              account_number: '0123456789',
+              account_name: 'Verified Receiver',
+            };
           if (path === '/misc/mobile-money')
             return [{ slug: 'mtn-gh', code: '0004', name: 'MTN Ghana' }];
           if (path === '/misc/mobile-money/resolve')
             return { account_name: 'Verified Receiver' };
           if (path === '/balances')
-            return { GHS: { available_balance: '100000.00' } };
+            return {
+              GHS: { available_balance: '100000.00' },
+              NGN: { available_balance: '100000.00' },
+            };
           if (path.startsWith('/transactions/')) return verification;
           return {};
         }),
@@ -265,6 +288,7 @@ describe('Provider exchange financial integrity', () => {
         details: { account_number: '0123456789', bank_code: '058' },
       },
     };
+    settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
     await settlement.reconcile(current.payoutReference!);
     await settlement.reconcile(current.payoutReference!);
     await expect(approval.approve(payload)).rejects.toThrow();
@@ -277,6 +301,253 @@ describe('Provider exchange financial integrity', () => {
       }),
     ).toBe(1);
   });
+
+  it('routes a bank payout through Kora once and reconciles the original recipient across a provider change', async () => {
+    settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
+    settings.PAYSTACK_EXCHANGE_USE_CASE_APPROVED = false;
+    settings.KORA_EXCHANGE_PAYOUT_MODE = 'REMITTANCE';
+    settings.EXCHANGE_PILOT_DIRECTION = 'BOTH';
+    settings.EXCHANGE_PILOT_MAX_GHS_TOTAL = '10.10';
+    settings.EXCHANGE_PILOT_MAX_NGN_TOTAL = '505';
+    expect(await service.banks()).toEqual([{ name: 'Test Bank', code: '058' }]);
+    const order = await createWalletOrder();
+    expect(order).toMatchObject({
+      autoReleasePending: true,
+      quote: {
+        destinationType: 'BANK',
+        total: '10.10',
+        targetAmount: '1000.00',
+      },
+    });
+    expect(kora.request).toHaveBeenCalledWith('POST', '/misc/banks/resolve', {
+      currency: 'NGN',
+      bank: '058',
+      account: '0123456789',
+    });
+    await Promise.all([
+      settlement.releasePilotOrders(),
+      settlement.releasePilotOrders(),
+    ]);
+    await settlement.release(
+      order.id,
+      fixture.users.requesterAdmin.id,
+      'Checked the existing payout',
+      'admin-replay-same-order',
+    );
+    const row = await db.providerExchangeOrder.findUniqueOrThrow({
+      where: { id: order.id },
+    });
+    const ref = row.payoutReference!;
+    const sends = kora.request.mock.calls.filter(
+      ([, path]) => path === '/transactions/disburse/remittance',
+    );
+    expect(sends).toHaveLength(1);
+    const payload = sends[0][2];
+    expect(payload).toMatchObject({
+      reference: ref,
+      remittance_data: { sender_name: 'Financial sender' },
+      destination: {
+        type: 'bank_account',
+        currency: 'NGN',
+        bank_account: { bank: '058', account: '0123456789' },
+      },
+    });
+    expect(String(payload.destination.amount)).toBe('1000');
+    expect(
+      await db.transferAttempt.findMany({
+        where: { transactionId: order.transactionId },
+      }),
+    ).toMatchObject([{ provider: 'KORA', providerReference: ref }]);
+    settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'PAYSTACK';
+    settings.EXCHANGE_PILOT_DIRECTION = 'OFF';
+    await expect(settlement.reconcile(ref, 'PAYSTACK')).resolves.toEqual({
+      ignored: true,
+    });
+    verification = {
+      reference: ref,
+      amount: 1000,
+      currency: 'NGN',
+      status: 'success',
+    };
+    await expect(settlement.reconcile(ref, 'KORA')).rejects.toThrow(
+      'destination',
+    );
+    verification.bank_account = {
+      bank_code: '058',
+      account_number: '9999999999',
+    };
+    await expect(settlement.reconcile(ref)).rejects.toThrow('destination');
+    expect((await service.get(fixture.users.sender.id, order.id)).status).toBe(
+      'PROCESSING',
+    );
+    verification.bank_account = {
+      bank_code: '058',
+      account_number: '0123456789',
+    };
+    await settlement.reconcile(ref, 'KORA');
+    await settlement.reconcile(ref);
+    expect((await service.get(fixture.users.sender.id, order.id)).status).toBe(
+      'SENT',
+    );
+    expect(
+      (await walletBalance(db, fixture.users.sender.id, 'GHS')).toFixed(2),
+    ).toBe('989.90');
+    verification.status = 'reversed';
+    await settlement.reconcile(ref);
+    await settlement.reconcile(ref);
+    expect((await service.get(fixture.users.sender.id, order.id)).status).toBe(
+      'REFUNDED',
+    );
+    expect(
+      (await walletBalance(db, fixture.users.sender.id, 'GHS')).toFixed(2),
+    ).toBe('1000.00');
+    expect(paystack.request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'pilot off',
+    'no cedi cap',
+    'over cedi cap',
+    'insufficient naira',
+    'provider changed',
+  ])('keeps the Kora bank payout manual for %s', async (scenario) => {
+    settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
+    settings.EXCHANGE_PILOT_MAX_NGN_TOTAL = '5000';
+    settings.EXCHANGE_PILOT_MAX_SOURCE_TOTAL = '9999';
+    settings.EXCHANGE_PILOT_DIRECTION =
+      scenario === 'pilot off' ? 'OFF' : 'BOTH';
+    settings.EXCHANGE_PILOT_MAX_GHS_TOTAL =
+      scenario === 'no cedi cap'
+        ? '0'
+        : scenario === 'over cedi cap'
+          ? '10.09'
+          : '10.10';
+    const order = await createWalletOrder();
+    if (scenario === 'insufficient naira') {
+      settings.KORA_NGN_PAYOUT_FEE_BUFFER = '1';
+      kora.request.mockResolvedValueOnce({
+        GHS: { available_balance: '100000' },
+        NGN: { available_balance: '1000' },
+      });
+    }
+    if (scenario === 'provider changed')
+      settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'PAYSTACK';
+    await settlement.releasePilotOrders();
+    expect(await service.get(fixture.users.sender.id, order.id)).toMatchObject({
+      status: 'READY',
+      autoReleasePending: false,
+      payoutReference: null,
+    });
+    expect(
+      kora.request.mock.calls.some(([, path]) => path.includes('/disburse')),
+    ).toBe(false);
+    expect(paystack.request).not.toHaveBeenCalled();
+  });
+
+  it('requires a new bank quote when the payout provider changes before funding', async () => {
+    settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
+    const q = await quote();
+    settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'PAYSTACK';
+    await expect(
+      service.create(
+        fixture.users.sender.id,
+        q.id,
+        '1234',
+        'changed-provider-before-debit',
+      ),
+    ).rejects.toThrow('new quote');
+    expect(
+      (await walletBalance(db, fixture.users.sender.id, 'GHS')).toFixed(2),
+    ).toBe('1000.00');
+  });
+
+  // Explicit merchant acceptance only. Normal CI uses synthetic provider responses.
+  const merchantTest =
+    process.env.TRUSTPAY_RUN_KORA_SANDBOX === 'yes' ? it : it.skip;
+  merchantTest.each(['GHS', 'NGN'] as const)(
+    'Kora merchant sandbox exchanges %s through the real test API',
+    async (source) => {
+      const key = process.env.KORA_SANDBOX_KEY ?? '';
+      if (
+        process.env.NODE_ENV !== 'test' ||
+        !/^sk_test_[A-Za-z0-9_-]+$/.test(key)
+      )
+        throw new Error('Only a Test Mode credential is supported');
+      const sandboxClient = new KoraClient(
+        new HttpService(),
+        new ConfigService({ NODE_ENV: 'test', KORA_SECRET_KEY: key }),
+        {
+          canExecute: async () => true,
+          recordSuccess: async () => {},
+          recordFailure: async () => {},
+        } as never,
+      );
+      kora.request.mockImplementation(
+        sandboxClient.request.bind(sandboxClient),
+      );
+      settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
+      settings.PAYSTACK_EXCHANGE_USE_CASE_APPROVED = false;
+      settings.KORA_EXCHANGE_PAYOUT_MODE =
+        process.env.KORA_EXCHANGE_PAYOUT_MODE === 'REGULAR'
+          ? 'REGULAR'
+          : 'REMITTANCE';
+      settings.EXCHANGE_PILOT_DIRECTION = 'BOTH';
+      settings.EXCHANGE_PILOT_MAX_GHS_TOTAL = '10.10';
+      settings.EXCHANGE_PILOT_MAX_NGN_TOTAL = '505.00';
+      const paysNaira = source === 'GHS';
+      rateLookup.getRate.mockResolvedValue({
+        rate: paysNaira ? 100 : 0.01,
+        markup: 0,
+        isStale: false,
+      });
+      const userId = fixture.users.sender.id;
+      const q = await service.quote(userId, {
+        sourceCurrency: source,
+        fundingSource: 'WALLET',
+        amount: paysNaira ? '10' : '500',
+        destinationCode: paysNaira ? '033' : 'airtel-gh',
+        destinationNumber: paysNaira ? '0000000000' : '233242426222',
+      });
+      const order = await service.create(
+        userId,
+        q.id,
+        '1234',
+        'sandbox-exchange-acceptance',
+      );
+      await settlement.releasePilotOrders();
+      const dispatched = await service.get(userId, order.id);
+      if (!dispatched.payoutReference)
+        throw new Error(
+          'No payout was dispatched. Check merchant test access and available payout balance.',
+        );
+      const ref = dispatched.payoutReference;
+      const deadline = Date.now() + 60000;
+      for (;;) {
+        try {
+          await settlement.reconcile(ref, 'KORA');
+        } catch {
+          /* Query-only recovery for delayed or incomplete provider evidence. */
+        }
+        const current = await service.get(userId, order.id);
+        if (current.status === 'SENT') break;
+        if (current.status !== 'PROCESSING' || Date.now() > deadline)
+          throw new Error(
+            `Test Mode reference ${ref} is ${current.status}. Check the original reference in Kora and verify returned recipient details before live use.`,
+          );
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+      }
+      expect(
+        await db.transferAttempt.count({
+          where: { transactionId: order.transactionId, provider: 'KORA' },
+        }),
+      ).toBe(1);
+      expect((await walletBalance(db, userId, source)).toFixed(2)).toBe(
+        paysNaira ? '989.90' : '495.00',
+      );
+      expect(paystack.request).not.toHaveBeenCalled();
+    },
+    180000,
+  );
 
   it('uses the same claim for a concurrent manual release and the pilot worker', async () => {
     enablePilot();
@@ -827,7 +1098,13 @@ describe('Provider exchange financial integrity', () => {
   it.each(['manual', 'pilot'] as const)(
     'sends one naira-to-cedis exchange through Kora with %s release',
     async (mode) => {
-      if (mode === 'pilot') enablePilot('NGN_TO_GHS', '505.00');
+      settings.EXCHANGE_NGN_PAYOUT_PROVIDER = 'KORA';
+      settings.PAYSTACK_EXCHANGE_USE_CASE_APPROVED = false;
+      if (mode === 'pilot') {
+        settings.EXCHANGE_PILOT_DIRECTION = 'BOTH';
+        settings.EXCHANGE_PILOT_MAX_NGN_TOTAL = '505.00';
+        settings.EXCHANGE_PILOT_MAX_GHS_TOTAL = '10.10';
+      }
       rateLookup.getRate.mockResolvedValue({
         rate: 0.01,
         markup: 0,

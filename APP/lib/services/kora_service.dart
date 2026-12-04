@@ -180,7 +180,7 @@ class KoraService {
   Future<Map<String, dynamic>> capabilities() async =>
       koraMap((await _api.client.get('/api/ghana/capabilities')).data);
   Future<List<Map<String, dynamic>>> banks() async =>
-      ((await _api.client.get('/api/payments/banks')).data as List)
+      ((await _api.client.get('/api/exchange/provider/banks')).data as List)
           .map(koraMap)
           .toList();
   Future<List<Map<String, dynamic>>> operators() async =>
