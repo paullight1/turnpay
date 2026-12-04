@@ -90,6 +90,7 @@ export class GhsWithdrawalsService {
     const recipient = await this.payouts.resolveRecipient(
       dto.mobileNumber,
       dto.operator,
+      amount,
     );
     if (
       dto.expectedName &&

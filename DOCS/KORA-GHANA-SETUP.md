@@ -10,12 +10,12 @@ From the repository root on a Mac or Linux machine with Node 22 and PostgreSQL t
 bash BACKEND/scripts/test-kora-sandbox.sh
 ```
 
-Paste your **Test Mode secret** at the hidden prompt. The command creates its own local test database and wallets, gets quotes, runs the automatic payout worker and checks each original reference against Kora. It uses Kora's remittance endpoint. If your Kora account is approved for regular payouts, run with `KORA_EXCHANGE_PAYOUT_MODE=REGULAR` before the command. Kora must enable the products for your test merchant, permit your payout IP where required and provide sufficient test balances.
+Paste your **Test Mode secret** at the hidden prompt. The command creates its own local test database and wallets, gets quotes, runs the automatic payout worker and checks each original reference against Kora. The sandbox command and backend both default to regular payouts. For an approved remittance merchant, set `KORA_EXCHANGE_PAYOUT_MODE=REMITTANCE` for both. Kora must enable the products for your test merchant, permit your payout IP where required and provide sufficient test balances.
 
 | Sandbox exchange | Test wallet debit including fee | Requested payment |
 | --- | --- | --- |
-| Cedis to naira | GH₵10.10 | ₦1,000 to Nigerian bank code `033`, account `0000000000` |
-| Naira to cedis | ₦505.00 | GH₵5 to `airtel-gh`, number `233242426222` |
+| Cedis to naira | GH₵20.20 | ₦1,000 to Nigerian bank code `033`, account `0000000000` |
+| Naira to cedis | ₦505.00 | GH₵10 to `airtel-gh`, number `233242426222` |
 
 The rates, fees and caps in this test apply only to the disposable test database. Every run creates fresh **sandbox** transfers. For a delayed or unresolved payout, check the reference printed by the test in the Kora dashboard. TrustPay requires a matching amount, currency, reference and recipient to mark an order Sent. The published single-payout verification example omits bank and MoMo details. If your merchant receives that response, keep automatic payouts off and ask Kora for a supported query that confirms the recipient. The command checks API reconciliation. A signed webhook delivery also needs a deployed staging callback. [Kora sandbox recipients](https://developers.korapay.com/docs/testing-your-integration) · [Payout verification](https://docs.korapay.com/?version=latest#ce2440eb-4576-4106-ba6f-bda9e8f4e06a)
 

@@ -1,3 +1,4 @@
+import { KoraPayoutsService } from '../kora/kora-payouts.service';
 import { RequestAuditContext } from '../common/services/request-audit-context';
 import {
   BadRequestException,
@@ -18,7 +19,7 @@ import { SettlementHoldService } from '../common/services/settlement-hold.servic
 import { encryptSensitiveValue } from '../common/utils/encryption';
 import { maskAccountNumber } from '../common/utils/masking';
 import { KoraCapabilitiesService } from '../kora/kora-capabilities.service';
-import { KoraClient, providerText, parseKoraMoney } from '../kora/kora.client';
+import { KoraClient, parseKoraMoney } from '../kora/kora.client';
 import {
   eligibleKoraUser,
   fundExchangeOrder,
@@ -98,6 +99,7 @@ export class ProviderExchangeService {
     private readonly kora: KoraClient,
     private readonly paystack: PaystackClient,
     private readonly holds: SettlementHoldService,
+    private readonly payouts: KoraPayoutsService,
   ) {}
   enabled() {
     return (
@@ -167,6 +169,7 @@ export class ProviderExchangeService {
       target,
       dto.destinationCode,
       dto.destinationNumber,
+      targetAmount,
     );
     const row = await this.prisma.providerExchangeQuote.create({
       data: {
@@ -197,10 +200,11 @@ export class ProviderExchangeService {
     }
     return listPaystackBanks(this.paystack);
   }
-  async resolveDestination(
+  private async resolveDestination(
     currency: 'GHS' | 'NGN',
     code: string,
     number: string,
+    amount: Decimal,
   ) {
     let name: string;
     if (currency === 'NGN') {
@@ -239,24 +243,7 @@ export class ProviderExchangeService {
         throw new ServiceUnavailableException(
           'Ghana MoMo payouts are not enabled',
         );
-      if (!/^233\d{9}$/.test(number))
-        throw new BadRequestException('Use a Ghana number starting with 233');
-      const operators = await this.kora.request<
-        Array<{ slug: string; code: string }>
-      >('GET', '/misc/mobile-money', undefined, { countryCode: 'GH' });
-      const operator = operators.find((item) => item.slug === code);
-      if (!operator?.code)
-        throw new BadRequestException('Choose an available Ghana MoMo network');
-      const data = await this.kora.request(
-        'POST',
-        '/misc/mobile-money/resolve',
-        { mobileMoneyCode: operator.code, phoneNumber: number, currency: 'GH' },
-      );
-      name = providerText(data.account_name).trim();
-      if (!name)
-        throw new BadRequestException(
-          'The MoMo recipient could not be verified',
-        );
+      name = (await this.payouts.resolveRecipient(number, code, amount)).name;
     }
     return {
       destinationType:
@@ -339,7 +326,6 @@ export class ProviderExchangeService {
     key: string,
     audit?: RequestAuditContext,
   ) {
-    this.requireEnabled();
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(key ?? ''))
       throw new BadRequestException('A valid Idempotency-Key is required');
     await this.pin.verifyRequired(userId, transactionPin);
@@ -355,6 +341,7 @@ export class ProviderExchangeService {
         );
       return orderView(existing);
     }
+    this.requireEnabled();
     // Completed replays have returned. Check pricing before reserving funds,
     // outside the money transaction (API-mode rate refreshes may use HTTP).
     const quoteForPricing = await this.prisma.providerExchangeQuote.findFirst({

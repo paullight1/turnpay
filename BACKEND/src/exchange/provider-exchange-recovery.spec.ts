@@ -29,6 +29,7 @@ describe('provider exchange quote and admin recovery', () => {
       {} as never,
       {} as never,
       {} as never,
+      {} as never,
     );
     expect(await service.recoverQuote('owner', 'quote')).toEqual({
       order: null,
@@ -75,6 +76,7 @@ describe('provider exchange quote and admin recovery', () => {
     };
     const service = new ProviderExchangeService(
       db as never,
+      {} as never,
       {} as never,
       {} as never,
       {} as never,

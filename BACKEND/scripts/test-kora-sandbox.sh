@@ -7,11 +7,18 @@ if [[ "${NODE_ENV:-}" == production ]]; then
   echo "Run this from the local test checkout." >&2
   exit 1
 fi
-if [[ -z "${KORA_SANDBOX_KEY:-}" ]]; then
-  read -rs -p "Kora test secret (hidden): " KORA_SANDBOX_KEY
+case "${KORA_EXCHANGE_PAYOUT_MODE:-REGULAR}" in
+  REGULAR|REMITTANCE) ;;
+  *) echo "Choose REGULAR or REMITTANCE, matching the deployed backend." >&2; exit 1 ;;
+esac
+# Keep the credential out of dependency installation and PostgreSQL subprocesses.
+sandbox_secret=${KORA_SANDBOX_KEY:-}
+unset KORA_SANDBOX_KEY
+if [[ -z "$sandbox_secret" ]]; then
+  read -rs -p "Kora test secret (hidden): " sandbox_secret
   echo
 fi
-if [[ ! "$KORA_SANDBOX_KEY" =~ ^sk_test_[A-Za-z0-9_-]+$ ]]; then
+if [[ ! "$sandbox_secret" =~ ^sk_test_[A-Za-z0-9_-]+$ ]]; then
   echo "A Kora Test Mode secret is required." >&2
   exit 1
 fi
@@ -33,6 +40,4 @@ export FINANCIAL_TEST_DATABASE_URL="postgresql://sandbox@localhost/trustpay_fina
 export DATABASE_URL="$FINANCIAL_TEST_DATABASE_URL"
 ./node_modules/.bin/prisma generate >/dev/null
 ./node_modules/.bin/prisma migrate deploy >/dev/null
-export KORA_SANDBOX_KEY
-export TRUSTPAY_RUN_KORA_SANDBOX=yes
-npm run test:financial:e2e -- --runTestsByPath test/kora-exchange.financial.e2e-spec.ts -t 'Kora merchant sandbox'
+KORA_SANDBOX_KEY="$sandbox_secret" TRUSTPAY_RUN_KORA_SANDBOX=yes npm run test:financial:e2e -- --runTestsByPath test/kora-exchange.financial.e2e-spec.ts -t 'Kora merchant sandbox'
