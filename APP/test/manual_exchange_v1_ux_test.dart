@@ -165,13 +165,14 @@ void main() {
     FlutterSecureStorage.setMockInitialValues(
         {'exchange-introduction-started-v1': 'true'});
     final manual = _V1Service()..receiptStarted = true;
+    final provider = _ProviderAvailability();
     await tester.pumpWidget(MaterialApp(
         theme: AppTheme.light,
-        home: ExchangeEntryScreen(
-            service: _ProviderAvailability(), manualService: manual)));
+        home: ExchangeEntryScreen(service: provider, manualService: manual)));
     await tester.pumpAndSettle();
     expect(find.text('Continue manual exchange'), findsNothing);
     expect(find.byType(KoraExchangeScreen), findsOneWidget);
+    expect(provider.configReads, 1);
     expect(manual.submittedIds, isEmpty);
     await tester.pumpWidget(const SizedBox());
   });
@@ -401,9 +402,13 @@ class _OfflineAvailability extends KoraService {
 }
 
 class _ProviderAvailability extends KoraService {
+  int configReads = 0;
   @override
-  Future<Map<String, dynamic>> config() async =>
-      {'enabled': true, 'hasOrders': true};
+  Future<Map<String, dynamic>> config() async {
+    configReads++;
+    return {'enabled': true, 'hasOrders': true};
+  }
+
   @override
   Future<Map<String, dynamic>?> pendingAttempt() async => null;
   @override

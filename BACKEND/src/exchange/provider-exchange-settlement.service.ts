@@ -15,12 +15,35 @@ import { LedgerService } from '../wallets/ledger.service';
 import { KoraPayoutsService } from '../kora/kora-payouts.service';
 import { KoraCapabilitiesService } from '../kora/kora-capabilities.service';
 import { PaystackClient } from '../paystack/paystack.client';
+import { PaystackTransferApprovalService } from '../paystack/paystack-transfer-approval.service';
+import { toMinorUnit } from '../payments/utils/provider-amount';
 import { SettlementHoldService } from '../common/services/settlement-hold.service';
 import { decryptSensitiveValue } from '../common/utils/encryption';
 import { asRecord, providerText } from '../kora/kora.client';
 import { eligibleKoraUser, serialMoney } from '../kora/kora.policy';
 import { reserveCurrencyLimit } from '../kora/kora-limits';
 import { orderInclude, orderView } from './provider-exchange.service';
+import {
+  configuredExchangePilot,
+  isPilotQuote,
+} from './provider-exchange-pilot';
+
+type ReleaseRequest =
+  | {
+      kind: 'admin';
+      adminId: string;
+      reason: string;
+      honorExpired: boolean;
+      audit?: RequestAuditContext;
+    }
+  | { kind: 'pilot' };
+
+// Treasury headroom only. The customer's price is already frozen in the quote.
+// https://support.paystack.com/en/articles/2130370
+function paystackPayoutCost(amount: Decimal) {
+  const fee = amount.lte(5000) ? 10 : amount.lte(50000) ? 25 : 50;
+  return new Decimal(fee).plus(amount.gte(10000) ? 50 : 0);
+}
 
 @Injectable()
 export class ProviderExchangeSettlementService {
@@ -32,6 +55,7 @@ export class ProviderExchangeSettlementService {
     private readonly config: ConfigService,
     private readonly capabilities: KoraCapabilitiesService,
     private readonly holds: SettlementHoldService,
+    private readonly approval: PaystackTransferApprovalService,
   ) {}
   async release(
     id: string,
@@ -49,6 +73,29 @@ export class ProviderExchangeSettlementService {
       throw new BadRequestException(
         'A valid attempt and a clear payment reason are required',
       );
+    await this.requireActiveAdmin(this.prisma, adminId);
+    return this.releaseOrder(id, {
+      kind: 'admin',
+      adminId,
+      reason: reason.trim(),
+      honorExpired,
+      audit,
+    });
+  }
+
+  private async requireActiveAdmin(
+    db: Pick<PrismaService, 'user'>,
+    adminId: string,
+  ) {
+    const admin = await db.user.findFirst({
+      where: { id: adminId, role: 'ADMIN', isSuspended: false },
+      select: { id: true },
+    });
+    if (!admin)
+      throw new ForbiddenException('An active admin account is required');
+  }
+
+  private async releaseOrder(id: string, request: ReleaseRequest) {
     if (
       !this.capabilities.get().exchange ||
       this.config.get('PAYSTACK_EXCHANGE_USE_CASE_APPROVED') !== true
@@ -69,11 +116,24 @@ export class ProviderExchangeSettlementService {
       throw new ConflictException(
         'Confirmed source funds are required before sending',
       );
-    if (existing.status === 'NEEDS_REVIEW' && !honorExpired)
+    if (
+      existing.status === 'NEEDS_REVIEW' &&
+      !(request.kind === 'admin' && request.honorExpired)
+    )
       throw new ConflictException(
         'Explicitly honor the original expired quote before sending',
       );
     const q = existing.quote;
+    const pilot =
+      request.kind === 'pilot' ? configuredExchangePilot(this.config) : null;
+    if (
+      request.kind === 'pilot' &&
+      (!existing.autoReleasePending ||
+        existing.status !== 'READY' ||
+        existing.fundingReference !== `WALLET:PX-${q.id}` ||
+        !isPilotQuote(pilot, q))
+    )
+      throw new ConflictException('This exchange requires manual release');
     const buffer =
       q.targetCurrency === 'GHS'
         ? new Decimal(
@@ -94,17 +154,59 @@ export class ProviderExchangeSettlementService {
       >('GET', '/balance');
       const available = balances.find((b) => b.currency === 'NGN');
       const raw = String(available?.balance ?? '0');
-      if (!/^\d+$/.test(raw) || new Decimal(raw).div(100).lt(q.targetAmount))
+      const required = q.targetAmount.plus(paystackPayoutCost(q.targetAmount));
+      if (!/^\d+$/.test(raw) || new Decimal(raw).div(100).lt(required))
         throw new ServiceUnavailableException(
           'Add funds to the naira payout balance, then retry this order',
         );
     }
     const reference = `px-${id.replaceAll('-', '')}`;
-    const claimed = await serialMoney(this.prisma, async (tx) => {
-      const admin = await tx.user.findUnique({ where: { id: adminId } });
-      if (!admin || admin.role !== 'ADMIN' || admin.isSuspended)
-        throw new ForbiddenException('An active admin account is required');
-      await eligibleKoraUser(tx, existing.userId);
+    const number = decryptSensitiveValue(
+      q.destinationEncrypted,
+      this.config.get('BANK_ACCOUNT_ENCRYPTION_KEY'),
+    );
+    const adminId = request.kind === 'admin' ? request.adminId : null;
+    const reason =
+      request.kind === 'admin' ? request.reason : 'Wallet exchange pilot';
+    // Recipient preparation moves no funds. A failure here leaves the order ready.
+    const recipient =
+      q.targetCurrency === 'NGN'
+        ? await this.paystack.request<{
+            recipient_code: string;
+            currency: string;
+            details?: { account_number: string; bank_code: string };
+          }>('POST', '/transferrecipient', {
+            type: 'nuban',
+            name: q.destinationName,
+            account_number: number,
+            bank_code: q.destinationCode,
+            currency: 'NGN',
+          })
+        : null;
+    if (
+      q.targetCurrency === 'NGN' &&
+      (!recipient?.recipient_code ||
+        recipient.currency !== 'NGN' ||
+        recipient.details?.account_number !== number ||
+        recipient.details?.bank_code !== q.destinationCode)
+    )
+      throw new ConflictException(
+        'The receiving bank account could not be prepared',
+      );
+    const bankTransfer = recipient
+      ? {
+          source: 'balance',
+          reference,
+          amount: toMinorUnit(q.targetAmount),
+          currency: 'NGN',
+          recipient: recipient.recipient_code,
+          reason: 'TrustPay exchange payout',
+        }
+      : null;
+    const email = await serialMoney(this.prisma, async (tx) => {
+      if (request.kind === 'admin')
+        await this.requireActiveAdmin(tx, request.adminId);
+      const user = await eligibleKoraUser(tx, existing.userId);
       const credential = await tx.transactionPinCredential.findUnique({
         where: { userId: existing.userId },
       });
@@ -113,6 +215,7 @@ export class ProviderExchangeSettlementService {
       await this.holds.assertSettlementAllowed(
         {
           operation: 'EXCHANGE',
+          userId: user.id,
           currency: q.targetCurrency,
           provider: q.targetCurrency === 'GHS' ? 'KORA' : 'PAYSTACK',
           reference,
@@ -125,15 +228,55 @@ export class ProviderExchangeSettlementService {
           payoutReference: null,
           fundedAt: { not: null },
           status: existing.status,
+          ...(pilot
+            ? {
+                autoReleasePending: true,
+                fundingReference: `WALLET:PX-${q.id}`,
+                transaction: {
+                  type: 'EXCHANGE',
+                  status: 'PENDING',
+                  userId: existing.userId,
+                  reference: `PX-${q.id}`,
+                  currency: q.sourceCurrency,
+                  amount: q.amount,
+                  fee: q.fee,
+                  ledgerEntries: {
+                    some: {
+                      source: 'EXCHANGE_PROVIDER_RESERVATION',
+                      direction: 'DEBIT',
+                      currency: q.sourceCurrency,
+                      amount: q.total,
+                      wallet: { userId: existing.userId },
+                    },
+                    none: { source: 'EXCHANGE_PROVIDER_REVERSAL' },
+                  },
+                },
+                quote: {
+                  fundingSource: 'WALLET',
+                  cancelledAt: null,
+                  expiresAt: { gt: new Date() },
+                  sourceCurrency: pilot.sourceCurrency,
+                  targetCurrency: pilot.targetCurrency,
+                  total: { gt: 0, lte: pilot.maxTotal },
+                },
+              }
+            : {}),
         },
         data: {
           status: 'PROCESSING',
           payoutReference: reference,
           releasedBy: adminId,
-          reason: reason.trim(),
+          autoReleasePending: false,
+          reason,
         },
       });
-      if (!update.count) return false;
+      if (!update.count) {
+        if (request.kind === 'pilot')
+          throw new ConflictException(
+            'Automatic release is no longer available',
+          );
+        return null;
+      }
       if (q.fundingSource === 'EXTERNAL')
         await reserveCurrencyLimit(
           tx,
@@ -155,29 +298,35 @@ export class ProviderExchangeSettlementService {
           },
         },
       });
+      if (bankTransfer && q.fundingSource === 'WALLET' && this.approval.enabled)
+        await this.approval.prepare(bankTransfer, tx);
       await tx.auditLog.create({
         data: {
           adminId,
-          action: 'PROVIDER_EXCHANGE_RELEASED',
+          action:
+            request.kind === 'pilot'
+              ? 'PROVIDER_EXCHANGE_PILOT_RELEASED'
+              : 'PROVIDER_EXCHANGE_RELEASED',
           targetType: 'ProviderExchangeOrder',
           targetId: id,
           reference,
-          reason: reason.trim(),
+          reason,
           before: { status: existing.status },
           after: { status: 'PROCESSING' },
-          metadata: audit ? { request: audit } : {},
+          metadata: pilot
+            ? {
+                sourceCurrency: q.sourceCurrency,
+                total: q.total.toFixed(2),
+                maxTotal: pilot.maxTotal.toFixed(2),
+              }
+            : request.kind === 'admin' && request.audit
+              ? { request: request.audit }
+              : {},
         },
       });
-      return true;
+      return user.email;
     });
-    if (claimed) {
-      const number = decryptSensitiveValue(
-        q.destinationEncrypted,
-        this.config.get('BANK_ACCOUNT_ENCRYPTION_KEY'),
-      );
-      const user = await this.prisma.user.findUniqueOrThrow({
-        where: { id: existing.userId },
-      });
+    if (email !== null) {
       // Persist dispatch before HTTP; after uncertainty only provider requery may settle it.
       await this.prisma.transferAttempt.update({
         where: {
@@ -196,31 +345,10 @@ export class ProviderExchangeSettlementService {
             number,
             operator: q.destinationCode,
             name: q.destinationName,
-            email: user.email,
+            email,
           });
-        else {
-          const recipient = await this.paystack.request<{
-            recipient_code: string;
-          }>('POST', '/transferrecipient', {
-            type: 'nuban',
-            name: q.destinationName,
-            account_number: number,
-            bank_code: q.destinationCode,
-            currency: 'NGN',
-          });
-          if (!recipient.recipient_code)
-            throw new ConflictException('Recipient confirmation is pending');
-          const minor = q.targetAmount.mul(100);
-          if (!minor.isInteger() || minor.gt(Number.MAX_SAFE_INTEGER))
-            throw new BadRequestException('Invalid transfer amount');
-          await this.paystack.request('POST', '/transfer', {
-            source: 'balance',
-            reference,
-            amount: minor.toNumber(),
-            recipient: recipient.recipient_code,
-            reason: 'TrustPay exchange payout',
-          });
-        }
+        else if (bankTransfer)
+          await this.paystack.request('POST', '/transfer', bankTransfer);
       } catch {
         /* An accepted transfer may have lost its response. Do not release funds or send again. */
       }
@@ -231,6 +359,52 @@ export class ProviderExchangeSettlementService {
         include: orderInclude,
       }),
     );
+  }
+
+  @Cron(CronExpression.EVERY_10_SECONDS, { waitForCompletion: true })
+  async releasePilotOrders() {
+    // Keep queued orders eligible for manual fallback when a pilot is switched off.
+    const orders = await this.prisma.providerExchangeOrder.findMany({
+      where: {
+        autoReleasePending: true,
+        status: 'READY',
+        payoutReference: null,
+      },
+      select: { id: true },
+      orderBy: { createdAt: 'asc' },
+      take: 5,
+    });
+    for (const { id } of orders) {
+      try {
+        await this.releaseOrder(id, { kind: 'pilot' });
+      } catch {
+        // Only a pre-dispatch failure can return to manual release. A claimed
+        // reference belongs to reconciliation even if dispatch lost its reply.
+        await serialMoney(this.prisma, async (tx) => {
+          const deferred = await tx.providerExchangeOrder.updateMany({
+            where: {
+              id,
+              status: 'READY',
+              payoutReference: null,
+              autoReleasePending: true,
+            },
+            data: {
+              autoReleasePending: false,
+              reason: 'Automatic release needs admin review',
+            },
+          });
+          if (deferred.count)
+            await tx.auditLog.create({
+              data: {
+                action: 'PROVIDER_EXCHANGE_PILOT_DEFERRED',
+                targetType: 'ProviderExchangeOrder',
+                targetId: id,
+                reason: 'Automatic release needs admin review',
+              },
+            });
+        });
+      }
+    }
   }
   async reconcile(reference: string) {
     const order = await this.prisma.providerExchangeOrder.findUnique({

@@ -4,6 +4,12 @@ import * as Joi from 'joi';
 
 const flag = () => Joi.boolean().truthy('true').falsy('false').default(false);
 export const koraConfigurationFields = {
+  EXCHANGE_PILOT_DIRECTION: Joi.string()
+    .valid('OFF', 'NGN_TO_GHS', 'GHS_TO_NGN')
+    .default('OFF'),
+  EXCHANGE_PILOT_MAX_SOURCE_TOTAL: Joi.string()
+    .pattern(/^\d{1,13}(\.\d{1,2})?$/)
+    .default('0'),
   PAYSTACK_EXCHANGE_USE_CASE_APPROVED: flag(),
   KORA_GHS_DAILY_LIMIT: Joi.string()
     .pattern(/^\d+(\.\d{1,2})?$/)

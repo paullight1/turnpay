@@ -41,7 +41,7 @@ export class ProviderExchangeController {
   @Get('config') async config(@CurrentUser() user: { userId: string }) {
     return {
       enabled: this.exchange.enabled(),
-      hasOrders: (await this.exchange.list(user.userId)).length > 0,
+      hasOrders: await this.exchange.hasOrders(user.userId),
       ghanaEnabled: this.capabilities.get().enabled,
       sourceCurrencies: ['GHS', 'NGN'],
       externalCurrencies: ['GHS'],
@@ -102,8 +102,8 @@ export class ProviderExchangeController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     const order = await this.exchange.get(user.userId, id);
-    if (order.payoutReference)
-      await this.settlement.reconcile(order.payoutReference);
+    if (!order.payoutReference) return order;
+    await this.settlement.reconcile(order.payoutReference);
     return this.exchange.get(user.userId, id);
   }
 }

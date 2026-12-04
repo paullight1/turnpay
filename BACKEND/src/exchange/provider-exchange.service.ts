@@ -26,6 +26,10 @@ import {
 } from '../kora/kora.policy';
 import { reserveCurrencyLimit } from '../kora/kora-limits';
 import { PaystackClient } from '../paystack/paystack.client';
+import {
+  configuredExchangePilot,
+  isPilotQuote,
+} from './provider-exchange-pilot';
 
 export type ProviderQuoteInput = {
   sourceCurrency: 'GHS' | 'NGN';
@@ -65,6 +69,7 @@ export function orderView(row: FundedOrder) {
     reference: `PX-${row.id}`,
     status: row.status,
     fundedAt: row.fundedAt,
+    autoReleasePending: row.autoReleasePending,
     payoutReference: row.payoutReference,
     reason: row.reason,
     createdAt: row.createdAt,
@@ -242,6 +247,13 @@ export class ProviderExchangeService {
     if (!quote) throw new NotFoundException('Exchange quote not found');
     return quoteView(quote);
   }
+  async hasOrders(userId: string): Promise<boolean> {
+    const order = await this.prisma.providerExchangeOrder.findFirst({
+      where: { userId },
+      select: { id: true },
+    });
+    return order !== null;
+  }
   async recoverQuote(userId: string, id: string) {
     return serialMoney(this.prisma, async (tx) => {
       const quote = await tx.providerExchangeQuote.findFirst({
@@ -380,6 +392,10 @@ export class ProviderExchangeService {
             quoteId,
             transactionId: transaction.id,
             createKeyHash: keyHash,
+            autoReleasePending: isPilotQuote(
+              configuredExchangePilot(this.config),
+              q,
+            ),
           },
           include: orderInclude,
         });

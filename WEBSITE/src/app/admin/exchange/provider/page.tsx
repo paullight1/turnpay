@@ -32,7 +32,7 @@ import {
 } from "@/components/ui/dialog";
 import { useAuth } from "@/lib/auth-provider";
 import { hasAdminAccess } from "@/lib/admin-access";
-import { getErrorMessage } from "@/lib/errors";
+import { getErrorMessage, getErrorStatus } from "@/lib/errors";
 import { createManualExchangeIdempotencyKey } from "@/lib/idempotency";
 import {
   providerAdminApi,
@@ -65,8 +65,9 @@ export default function ProviderExchangeQueue() {
       (await providerAdminApi.orders(filter, pageParam)).data,
     getNextPageParam: (last) => last.nextCursor ?? undefined,
     enabled: allowed,
-    refetchInterval: 15000,
+    refetchInterval: (query) => 15000 * (query.state.data?.pages.length || 1),
     refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
   });
   const notifications = useQuery({
     queryKey: ["provider-exchange-notifications", profile?.id],
@@ -86,10 +87,10 @@ export default function ProviderExchangeQueue() {
   const visible =
     filter === "ALL" ? all : all.filter((order) => order.status === filter);
   async function refresh() {
-    await client.invalidateQueries({ queryKey: ["provider-exchange-orders"] });
-    await client.invalidateQueries({
-      queryKey: ["provider-exchange-notifications"],
-    });
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ["provider-exchange-orders", profile?.id] }),
+      client.invalidateQueries({ queryKey: ["provider-exchange-notifications", profile?.id] }),
+    ]);
   }
   async function send() {
     if (!selected || inFlight.current) return;
@@ -118,6 +119,9 @@ export default function ProviderExchangeQueue() {
       setFilter("PROCESSING");
       await refresh();
     } catch (err) {
+      const status = getErrorStatus(err);
+      if (status !== undefined && [400, 401, 403, 404, 422].includes(status))
+        setAttempt(null);
       setError(
         getErrorMessage(
           err,
@@ -226,7 +230,7 @@ export default function ProviderExchangeQueue() {
             role="alert"
             className="rounded-xl border border-destructive/30 p-5"
           >
-            <p>Exchange payments could not load.</p>
+            <p>{orders.data ? "Refresh failed. Showing the last loaded payments." : "Exchange payments could not load."}</p>
             <Button className="mt-3" onClick={() => void orders.refetch()}>
               Try again
             </Button>
@@ -285,6 +289,11 @@ export default function ProviderExchangeQueue() {
                     · {order.reference}
                   </p>
                 </div>
+                {order.status === "READY" && (order.autoReleasePending || order.reason) && (
+                  <p className="text-sm">
+                    {order.autoReleasePending ? "Queued for automatic payout" : order.reason}
+                  </p>
+                )}
                 {order.status === "NEEDS_REVIEW" && (
                   <p className="text-sm">
                     Check the payment and original quote before release.
@@ -308,10 +317,8 @@ export default function ProviderExchangeQueue() {
                         }}
                       >
                         <ArrowUpRight className="size-4" />
-                        Send{" "}
-                        {order.quote.targetCurrency === "NGN"
-                          ? "naira"
-                          : "cedis"}
+                        {order.autoReleasePending ? "Release manually" :
+                          order.quote.targetCurrency === "NGN" ? "Send naira" : "Send cedis"}
                       </Button>
                     )}
                   {order.payoutReference && order.status !== "SENT" && (

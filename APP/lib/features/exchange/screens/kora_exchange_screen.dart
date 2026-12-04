@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/router/app_router.dart';
+import '../../../core/money/money_value.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/tp_page_header.dart';
 import '../../../core/state/wallet_refresh_signal.dart';
@@ -40,10 +41,14 @@ class _ExchangeEntryScreenState extends State<ExchangeEntryScreen> {
   }
 
   Future<Map<String, dynamic>> _entry() async {
-    final config = await _service.config();
-    final providerPending = await _service.pendingAttempt() != null;
-    final manualPending = (await _manual.pendingCreateAttempts())
-        .any((attempt) => attempt.action == 'create');
+    final (config, providerAttempt, manualAttempts) = await (
+      _service.config(),
+      _service.pendingAttempt(),
+      _manual.pendingCreateAttempts(),
+    ).wait;
+    final providerPending = providerAttempt != null;
+    final manualPending =
+        manualAttempts.any((attempt) => attempt.action == 'create');
     return {
       ...config,
       'hasPending': providerPending,
@@ -119,7 +124,8 @@ class _ExchangeEntryScreenState extends State<ExchangeEntryScreen> {
               const SizedBox(height: 12),
               OutlinedButton(
                   onPressed: () => Navigator.of(context).push(MaterialPageRoute(
-                      builder: (_) => KoraExchangeScreen(service: _service))),
+                      builder: (_) => KoraExchangeScreen(
+                          service: _service, initialConfig: snapshot.data))),
                   child: const Text('Other exchange history')),
             ])),
           );
@@ -131,6 +137,7 @@ class _ExchangeEntryScreenState extends State<ExchangeEntryScreen> {
           builder: (_) => providerExchange
               ? KoraExchangeScreen(
                   service: _service,
+                  initialConfig: snapshot.data,
                   showBackButton: widget.showBackButton,
                   active: widget.active)
               : ManualExchangeScreen(
@@ -144,12 +151,14 @@ class _ExchangeEntryScreenState extends State<ExchangeEntryScreen> {
 class KoraExchangeScreen extends StatefulWidget {
   final KoraService? service;
   final KoraOrder? initialOrder;
+  final Map<String, dynamic>? initialConfig;
   final bool showBackButton, active;
   final Future<String?> Function(BuildContext)? authorize;
   const KoraExchangeScreen(
       {super.key,
       this.service,
       this.initialOrder,
+      this.initialConfig,
       this.authorize,
       this.showBackButton = true,
       this.active = true});
@@ -162,7 +171,6 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
   late final KoraService _service;
   late Future<Map<String, dynamic>> _config;
   late Future<Map<String, String>> _balances;
-  late Future<List<KoraOrder>> _orders;
   Future<List<Map<String, dynamic>>>? _recipients;
   final _amount = TextEditingController(), _recipient = TextEditingController();
   final _scroll = ScrollController();
@@ -175,59 +183,58 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
       _restoreComplete = false,
       _pending = false,
       _foreground = true;
-  Timer? _timer;
+  Timer? _timer, _quoteTimer;
+  Future<void>? _statusRequest;
   @override
   void initState() {
     super.initState();
     _service = widget.service ?? KoraService();
     _order = widget.initialOrder;
     WidgetsBinding.instance.addObserver(this);
-    _load();
     if (widget.initialOrder == null) {
+      _load(config: widget.initialConfig);
       unawaited(_restore());
     } else {
       _restoreComplete = true;
+      if (widget.active) unawaited(_refreshOrder());
     }
     _timer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (widget.active && _foreground && !_busy && _order?.active == true) {
+      if (widget.active &&
+          _foreground &&
+          !_busy &&
+          _order?.active == true &&
+          TickerMode.valuesOf(context).enabled &&
+          ModalRoute.of(context)?.isCurrent != false) {
         unawaited(_refreshOrder());
       }
     });
   }
 
-  void _load() {
-    _config = _service.config();
+  void _load({Map<String, dynamic>? config}) {
+    _config = config == null ? _service.config() : Future.value(config);
     _balances = _service.balances();
-    _orders = _service.orders();
-    _balances.catchError((Object error) => <String, String>{});
-    _orders.catchError((Object error) => <KoraOrder>[]);
+    _config.ignore();
+    _balances.ignore();
   }
 
   Future<void> _restore() async {
     try {
       final pending = await _service.pendingAttempt();
       if (pending != null) {
-        final orders = await _orders;
-        KoraOrder? existing;
-        for (final row in orders) {
-          if (row.quote.id == pending['quoteId']) existing = row;
-        }
+        final quoteId = pending['quoteId'] as String;
+        final existing = await _service.recoverOrderAttempt(quoteId);
         if (existing != null) {
-          await _service.acknowledgeOrder(existing);
           if (mounted) setState(() => _order = existing);
         } else {
-          final recovered =
-              await _service.recoverOrderAttempt('${pending['quoteId']}');
-          if (recovered != null) {
-            if (mounted) setState(() => _order = recovered);
-            return;
-          }
-          final quote = await _service.getQuote('${pending['quoteId']}');
+          final quote = await _service.getQuote(quoteId);
           if (mounted) {
             setState(() {
               _quote = quote;
               _source = quote.sourceCurrency;
               _funding = quote.fundingSource;
+              _amount.text = quote.amount;
+              _code = quote.destinationCode;
+              _recipient.clear();
               _pending = true;
               _step = 2;
             });
@@ -241,19 +248,19 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
           if (mounted) setState(() => _order = existing);
         }
       }
+      if (mounted) setState(() => _restoreComplete = true);
     } catch (error) {
       if (mounted) {
         setState(() {
           _message = ghanaError(error);
           if (error is KoraQuoteExpired) {
+            _restoreComplete = true;
             _quote = null;
             _pending = false;
             _step = 0;
           }
         });
       }
-    } finally {
-      if (mounted) setState(() => _restoreComplete = true);
     }
   }
 
@@ -269,6 +276,7 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
+    _quoteTimer?.cancel();
     _amount.dispose();
     _recipient.dispose();
     _scroll.dispose();
@@ -327,55 +335,125 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
               ? 'Choose the receiving bank.'
               : 'Choose the MoMo network.');
         }
-        final quote = await _service.quote(
-            source: _source,
-            funding: _funding,
-            amount: _amount.text,
-            code: _code!,
-            number: _recipient.text);
-        if (mounted) {
-          setState(() {
-            _quote = quote;
-            _step = 2;
-          });
-        }
-        _top();
+        await _requestQuote();
       });
-  Future<void> _withdraw() => _run(() async {
-        if (!_restoreComplete || _quote == null) return;
+
+  Future<void> _requestQuote() async {
+    if (_source == 'GHS' &&
+        !RegExp(r'^\d{10}$').hasMatch(_recipient.text.trim())) {
+      throw const FormatException(
+          'Enter the 10-digit Nigerian account number.');
+    }
+    final quote = await _service.quote(
+        source: _source,
+        funding: _funding,
+        amount: _amount.text,
+        code: _code!,
+        number: _recipient.text.trim());
+    if (mounted) {
+      setState(() {
+        _quote = quote;
+        _step = 2;
+      });
+      _quoteTimer?.cancel();
+      _quoteTimer = Timer(quote.expiresAt.difference(DateTime.now()), () {
+        if (mounted && _quote == quote && _order == null) setState(() {});
+      });
+    }
+    if (mounted) _top();
+  }
+
+  void _editRecipient() {
+    _quoteTimer?.cancel();
+    setState(() {
+      _step = 1;
+      _quote = null;
+      _recipients ??=
+          _source == 'GHS' ? _service.banks() : _service.operators();
+    });
+    _top();
+  }
+
+  Future<void> _confirmExchange() => _run(() async {
+        final quote = _quote;
+        if (!_restoreComplete || quote == null) return;
+        if (_pending) {
+          final recovered = await _service.recoverOrderAttempt(quote.id);
+          if (!mounted) return;
+          if (recovered != null) {
+            _showCreated(recovered);
+            return;
+          }
+        }
+        if (!_pending && !quote.expiresAt.isAfter(DateTime.now())) {
+          if (_recipient.text.isEmpty) {
+            _editRecipient();
+          } else {
+            await _requestQuote();
+          }
+          return;
+        }
         final pin = await (widget.authorize ?? requireGhanaPin)(context);
         if (pin == null || !mounted) return;
-        final order = await _service.createOrder(_quote!, pin);
-        if (!mounted) return;
-        setState(() {
-          _order = order;
-          _pending = false;
-          _orders = _service.orders();
-        });
-        walletRefreshSignal.bump();
-        _top();
+        if (!_pending && !quote.expiresAt.isAfter(DateTime.now())) return;
+        try {
+          final order = await _service.createOrder(quote, pin);
+          if (mounted) _showCreated(order);
+        } catch (_) {
+          // A dropped response can follow a committed debit. Keep this quote
+          // locked until the durable attempt has been checked.
+          if (mounted) setState(() => _pending = true);
+          final saved = await _service.pendingAttempt();
+          if (mounted && saved != null && saved['quoteId'] != quote.id) {
+            setState(() => _restoreComplete = false);
+            await _restore();
+            return;
+          }
+          if (mounted) setState(() => _pending = saved != null);
+          rethrow;
+        }
       });
-  Future<void> _refreshOrder() async {
+
+  void _showCreated(KoraOrder order) {
+    _quoteTimer?.cancel();
+    setState(() {
+      _order = order;
+      _pending = false;
+    });
+    walletRefreshSignal.bump();
+    _top();
+  }
+
+  Future<void> _refreshOrder({bool verifyProvider = false}) {
     final current = _order;
-    if (current == null) return;
+    if (current == null) return Future.value();
+    if (_statusRequest != null) return _statusRequest!;
+    final request = _readStatus(current, verifyProvider);
+    setState(() {
+      _statusRequest = request;
+    });
+    return request.whenComplete(() {
+      if (mounted && _statusRequest == request)
+        setState(() => _statusRequest = null);
+    });
+  }
+
+  Future<void> _readStatus(KoraOrder current, bool verifyProvider) async {
     try {
-      final next = await _service.order(current.id);
-      if (!mounted) return;
+      final next = verifyProvider
+          ? await _service.refreshOrder(current.id)
+          : await _service.order(current.id);
+      if (!mounted || _order?.id != current.id || next.id != current.id) return;
       if (next.status == 'REFUNDED' && current.status != 'REFUNDED') {
         walletRefreshSignal.bump();
       }
-      setState(() => _order = next);
+      setState(() {
+        _order = next;
+        _message = null;
+      });
     } catch (error) {
-      if (mounted) {
-        setState(() {
-          _message = ghanaError(error);
-          if (error is KoraQuoteExpired) {
-            _quote = null;
-            _pending = false;
-            _step = 0;
-          }
-        });
-      }
+      if (mounted && _order?.id == current.id)
+        setState(() => _message = ghanaError(error));
     }
   }
 
@@ -391,15 +469,27 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
               if (_order != null) {
                 await _refreshOrder();
               } else {
-                setState(_load);
+                setState(() => _load());
+                try {
+                  await (_config, _balances).wait;
+                } catch (_) {
+                  // Each field displays its own refresh error.
+                }
               }
             },
             child: ListView(
                 controller: _scroll,
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.all(20),
                 children: [
                   if (_order != null)
                     ..._orderWidgets(_order!)
+                  else if (!_restoreComplete && _message != null)
+                    OutlinedButton(
+                        onPressed: _busy ? null : () => _run(_restore),
+                        child: const Text('Check original exchange'))
+                  else if (!_restoreComplete)
+                    const Center(child: CircularProgressIndicator())
                   else ...[
                     Text(_source == 'GHS' ? 'Cedis to naira' : 'Naira to cedis',
                         style: AppTextStyles.headingL),
@@ -445,8 +535,20 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
                                 child: CircularProgressIndicator());
                           }
                           if (snapshot.data!['enabled'] != true) {
-                            return _notice(
-                                'Exchange payments are being prepared. Your existing orders remain below.');
+                            return Column(children: [
+                              _notice(
+                                  'New exchange payouts are currently unavailable. You can track previous payments in History.'),
+                              if (_pending)
+                                TextButton(
+                                    onPressed:
+                                        _busy ? null : () => _run(_restore),
+                                    child:
+                                        const Text('Check original exchange')),
+                              TextButton(
+                                  onPressed: () =>
+                                      context.push(AppRoutes.activity),
+                                  child: const Text('View exchange history')),
+                            ]);
                           }
                           final ghana = snapshot.data!['ghana'] is Map
                               ? Map<String, dynamic>.from(
@@ -482,7 +584,7 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
                                   ]),
                                   const SizedBox(height: 24),
                                   Text(
-                                      'You pay in ${_source == 'GHS' ? 'cedis' : 'naira'}',
+                                      'Amount to exchange in ${_source == 'GHS' ? 'cedis' : 'naira'}',
                                       style: AppTextStyles.headingM),
                                   const SizedBox(height: 12),
                                   TextField(
@@ -508,7 +610,10 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
                                   FutureBuilder<Map<String, String>>(
                                       future: _balances,
                                       builder: (context, snapshot) => Text(
-                                          snapshot.hasError
+                                          snapshot.hasError ||
+                                                  (snapshot.hasData &&
+                                                      snapshot.data![_source] ==
+                                                          null)
                                               ? 'Balance unavailable'
                                               : snapshot.hasData &&
                                                       snapshot.data![_source] !=
@@ -546,8 +651,21 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
                                       future: _recipients,
                                       builder: (context, snapshot) {
                                         if (snapshot.hasError) {
-                                          return _notice(
-                                              'Recipients could not load. Go back and try again.');
+                                          return OutlinedButton.icon(
+                                            onPressed: _busy
+                                                ? null
+                                                : () => setState(() {
+                                                      _recipients =
+                                                          _source == 'GHS'
+                                                              ? _service.banks()
+                                                              : _service
+                                                                  .operators();
+                                                    }),
+                                            icon: const Icon(Icons.refresh),
+                                            label: Text(_source == 'GHS'
+                                                ? 'Retry bank list'
+                                                : 'Retry MoMo networks'),
+                                          );
                                         }
                                         if (!snapshot.hasData) {
                                           return const LinearProgressIndicator();
@@ -601,27 +719,34 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
                                 ],
                                 if (_step == 2 && _quote != null) ...[
                                   ..._quoteWidgets(_quote!),
+                                  if (!_pending &&
+                                      _quote!.fundingSource == 'WALLET')
+                                    _balanceShortfall(_quote!),
                                   const SizedBox(height: 20),
                                   if (_pending)
                                     _notice(
-                                        'Your previous request is awaiting confirmation. Retry these same details; we will not create another debit.'),
+                                        'We’ll check your original exchange before asking you to confirm again.'),
+                                  if (!_pending &&
+                                      !_quote!.expiresAt
+                                          .isAfter(DateTime.now()))
+                                    _notice(
+                                        'This quote has expired. Refresh it to see the current rate and amount.'),
                                   FilledButton(
                                       onPressed: _busy || !_restoreComplete
                                           ? null
-                                          : _withdraw,
+                                          : _confirmExchange,
                                       child: Text(_busy
                                           ? 'Confirming…'
                                           : _pending
                                               ? 'Retry exchange'
-                                              : 'Withdraw')),
+                                              : !_quote!.expiresAt
+                                                      .isAfter(DateTime.now())
+                                                  ? 'Refresh quote'
+                                                  : 'Confirm exchange')),
                                   if (!_pending)
                                     TextButton(
-                                        onPressed: _busy
-                                            ? null
-                                            : () => setState(() {
-                                                  _step = 1;
-                                                  _quote = null;
-                                                }),
+                                        onPressed:
+                                            _busy ? null : _editRecipient,
                                         child: const Text('Change recipient')),
                                 ],
                               ]);
@@ -671,8 +796,42 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
           border: Border.all(color: AppColors.border),
           borderRadius: BorderRadius.circular(12)),
       child: Text(text));
+
+  Widget _balanceShortfall(KoraQuote quote) =>
+      FutureBuilder<Map<String, String>>(
+        future: _balances,
+        builder: (context, snapshot) {
+          final balance = snapshot.data?[quote.sourceCurrency];
+          if (balance == null) return const SizedBox.shrink();
+          final shortfall = MoneyValue.parse(quote.total).minorUnits -
+              MoneyValue.parse(balance).minorUnits;
+          if (shortfall <= BigInt.zero) return const SizedBox.shrink();
+          final amount = koraMoney(
+              MoneyValue.fromMinorUnits(shortfall).decimalString,
+              quote.sourceCurrency);
+          return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const SizedBox(height: 12),
+                _notice(
+                    'Your last wallet balance is $amount short of the total, including the fee.'),
+                TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () {
+                            _quoteTimer?.cancel();
+                            setState(() {
+                              _quote = null;
+                              _step = 0;
+                            });
+                            _top();
+                          },
+                    child: const Text('Change amount')),
+              ]);
+        },
+      );
   List<Widget> _quoteWidgets(KoraQuote q) => [
-        const Text('You receive',
+        const Text('Recipient receives',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
         const SizedBox(height: 8),
         Text(koraMoney(q.targetAmount, q.targetCurrency),
@@ -694,8 +853,9 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
       ];
   Widget _line(String label, String value) => Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(children: [
-        Expanded(child: Text(label)),
+      child:
+          Wrap(alignment: WrapAlignment.spaceBetween, spacing: 12, children: [
+        Text(label),
         Text(value,
             style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17))
       ]));
@@ -716,10 +876,9 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
         Text(order.quote.destinationMasked),
         const SizedBox(height: 20),
         if (order.status == 'READY') ...[
-          _notice('Waiting for admin'),
-          const SizedBox(height: 8),
-          const Text(
-              'Your money is confirmed. Our team can now send it to your recipient.')
+          _notice(order.autoReleasePending
+              ? 'Your payment is confirmed and queued for automatic payout.'
+              : 'Your payment is confirmed. Our team will release the payout.')
         ],
         if (order.status == 'PROCESSING')
           const Text(
@@ -732,25 +891,44 @@ class _KoraExchangeScreenState extends State<KoraExchangeScreen>
               initialPayment: order.payment,
               onConfirmed: () => unawaited(_refreshOrder())),
         const SizedBox(height: 20),
+        _line('Exchange fee',
+            koraMoney(order.quote.fee, order.quote.sourceCurrency)),
+        _line(
+            order.status == 'REFUNDED'
+                ? 'Returned to wallet'
+                : order.quote.fundingSource == 'WALLET'
+                    ? 'Paid from wallet'
+                    : 'Payment total',
+            koraMoney(order.quote.total, order.quote.sourceCurrency)),
+        const SizedBox(height: 12),
         SelectableText(order.reference, style: AppTextStyles.bodyS),
         const SizedBox(height: 12),
         OutlinedButton(
-            onPressed: () => _run(() async {
-                  final next = await _service.refreshOrder(order.id);
-                  if (mounted) setState(() => _order = next);
-                }),
-            child: const Text('Check payment status')),
+            onPressed: _statusRequest != null
+                ? null
+                : () => _refreshOrder(verifyProvider: true),
+            child: Text(_statusRequest != null
+                ? 'Checking status…'
+                : 'Check payment status')),
         const SizedBox(height: 8),
         OutlinedButton(
-            onPressed: () => setState(() {
-                  _order = null;
-                  _quote = null;
-                  _step = 0;
-                  _amount.clear();
-                  _recipient.clear();
-                  _code = null;
-                  _message = null;
-                }),
+            onPressed: () {
+              setState(() {
+                _statusRequest = null;
+                _order = null;
+                _quote = null;
+                _step = 0;
+                _amount.clear();
+                _recipient.clear();
+                _code = null;
+                _message = null;
+                _pending = false;
+                _restoreComplete = false;
+                _load();
+              });
+              unawaited(_restore());
+              _top();
+            },
             child: const Text('Start another exchange')),
       ];
 }

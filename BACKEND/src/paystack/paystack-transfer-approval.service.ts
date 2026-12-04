@@ -7,7 +7,7 @@ import { validateSync } from 'class-validator';
 import { PrismaService } from '../prisma/prisma.service';
 import { SettlementHoldService } from '../common/services/settlement-hold.service';
 import { isKycTierAtLeast } from '../common/utils/kyc-tier';
-import { toMinorUnit } from '../payments/utils/provider-amount';
+import { fromMinorUnit, toMinorUnit } from '../payments/utils/provider-amount';
 import { PaystackTransferApprovalDto } from './paystack-transfer-approval.dto';
 
 const includeReservation = {
@@ -47,9 +47,12 @@ export class PaystackTransferApprovalService {
   }
 
   /** Must commit BEFORE the provider receives POST /transfer. */
-  async prepare(body: PaystackTransferApprovalDto): Promise<void> {
+  async prepare(
+    body: PaystackTransferApprovalDto,
+    tx?: Prisma.TransactionClient,
+  ): Promise<void> {
     const payload = this.validate(body);
-    await this.decide(payload, true);
+    await this.decide(payload, true, tx);
   }
 
   async approve(body: unknown): Promise<{ approved: true }> {
@@ -133,42 +136,48 @@ export class PaystackTransferApprovalService {
   private async decide(
     payload: PaystackTransferApprovalDto,
     preparing: boolean,
+    client?: Prisma.TransactionClient,
   ) {
     const execution = this.config.get<unknown>('WITHDRAWALS_ENABLED');
     if (!this.enabled || (execution !== true && execution !== 'true'))
       this.reject();
-    await this.prisma.$transaction(
-      async (tx) => {
-        const where = {
-          provider_providerReference: {
-            provider: 'PAYSTACK' as const,
-            providerReference: payload.reference,
-          },
-        };
-        const initial = await tx.transferAttempt.findUnique({
-          where,
-          select: { transactionId: true },
-        });
-        if (!initial) this.reject();
-        // Use the same transaction row that settlement/refund transitions update.
-        // Re-read after locking; do not decide from a stale pre-lock snapshot.
-        await tx.$queryRaw`SELECT id FROM transactions WHERE id = ${initial.transactionId} FOR UPDATE`;
-        const attempt = await tx.transferAttempt.findUnique({
-          where,
-          include: includeReservation,
-        });
-        if (!attempt) this.reject();
-        const transaction = attempt.transaction;
+    const check = async (tx: Prisma.TransactionClient) => {
+      const where = {
+        provider_providerReference: {
+          provider: 'PAYSTACK' as const,
+          providerReference: payload.reference,
+        },
+      };
+      const initial = await tx.transferAttempt.findUnique({
+        where,
+        select: { transactionId: true },
+      });
+      if (!initial) this.reject();
+      // Use the same transaction row that settlement/refund transitions update.
+      // Re-read after locking; do not decide from a stale pre-lock snapshot.
+      await tx.$queryRaw`SELECT id FROM transactions WHERE id = ${initial.transactionId} FOR UPDATE`;
+      const attempt = await tx.transferAttempt.findUnique({
+        where,
+        include: includeReservation,
+      });
+      if (!attempt) this.reject();
+      const transaction = attempt.transaction;
+      if (
+        transaction.status !== 'PENDING' ||
+        transaction.user.isSuspended ||
+        transaction.user.kycStatus !== 'VERIFIED' ||
+        !isKycTierAtLeast(transaction.user.kycTier, 'TIER_1')
+      )
+        this.reject();
+      if (transaction.type === 'EXCHANGE') {
+        await this.assertExchangeReservation(tx, attempt, payload, preparing);
+      } else {
         if (
           attempt.status !== 'PENDING' ||
-          transaction.status !== 'PENDING' ||
           transaction.type !== 'WITHDRAW' ||
           transaction.currency !== 'NGN' ||
           transaction.reference !== payload.reference ||
-          toMinorUnit(transaction.amount) !== payload.amount ||
-          transaction.user.isSuspended ||
-          transaction.user.kycStatus !== 'VERIFIED' ||
-          !isKycTierAtLeast(transaction.user.kycTier, 'TIER_1')
+          toMinorUnit(transaction.amount) !== payload.amount
         )
           this.reject();
         const entries = await tx.ledgerEntry.findMany({
@@ -196,89 +205,172 @@ export class PaystackTransferApprovalService {
           },
           tx,
         );
+      }
 
-        const metadata = this.record(attempt.metadata);
-        const stored = this.record(metadata.transferApproval);
-        if (preparing && !Object.keys(stored).length) {
-          if (attempt.providerStatus !== 'RESERVED') this.reject();
-          const intent: Intent = {
-            recipient: payload.recipient,
-            expiresAt: Date.now() + 300_000,
-            signature: '',
-          };
-          intent.signature = this.seal(payload, intent.expiresAt, attempt);
-          await tx.transferAttempt.update({
-            where: { id: attempt.id },
-            data: {
-              metadata: {
-                ...metadata,
-                transferApproval: intent,
-              },
+      const metadata = this.record(attempt.metadata);
+      const stored = this.record(metadata.transferApproval);
+      if (preparing && !Object.keys(stored).length) {
+        if (attempt.providerStatus !== 'RESERVED') this.reject();
+        const intent: Intent = {
+          recipient: payload.recipient,
+          expiresAt: Date.now() + 300_000,
+          signature: '',
+        };
+        intent.signature = this.seal(payload, intent.expiresAt, attempt);
+        await tx.transferAttempt.update({
+          where: { id: attempt.id },
+          data: {
+            metadata: {
+              ...metadata,
+              transferApproval: intent,
             },
-          });
-          await tx.auditLog.create({
-            data: {
-              action: 'PAYSTACK_TRANSFER_APPROVAL_PREPARED',
-              targetType: 'Transaction',
-              targetId: transaction.id,
-              reference: payload.reference,
-              metadata: {
-                amount: transaction.amount.toFixed(2),
-                currency: 'NGN',
-                expiresAt: intent.expiresAt,
-              },
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            action: 'PAYSTACK_TRANSFER_APPROVAL_PREPARED',
+            targetType: 'Transaction',
+            targetId: transaction.id,
+            reference: payload.reference,
+            metadata: {
+              amount: fromMinorUnit(payload.amount).toFixed(2),
+              currency: 'NGN',
+              expiresAt: intent.expiresAt,
             },
-          });
-          return;
-        }
-        if (
-          typeof stored.expiresAt !== 'number' ||
-          stored.expiresAt <= Date.now() ||
-          stored.expiresAt > Date.now() + 300_000 ||
-          stored.recipient !== payload.recipient ||
-          typeof stored.signature !== 'string' ||
-          !/^[a-f0-9]{64}$/.test(stored.signature)
+          },
+        });
+        return;
+      }
+      if (
+        typeof stored.expiresAt !== 'number' ||
+        stored.expiresAt <= Date.now() ||
+        stored.expiresAt > Date.now() + 300_000 ||
+        stored.recipient !== payload.recipient ||
+        typeof stored.signature !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(stored.signature)
+      )
+        this.reject();
+      const expected = this.seal(payload, stored.expiresAt, attempt);
+      if (
+        !timingSafeEqual(
+          Buffer.from(expected, 'hex'),
+          Buffer.from(stored.signature, 'hex'),
         )
-          this.reject();
-        const expected = this.seal(payload, stored.expiresAt, attempt);
-        if (
-          !timingSafeEqual(
-            Buffer.from(expected, 'hex'),
-            Buffer.from(stored.signature, 'hex'),
-          )
-        )
-          this.reject();
-        // Provider retries approve the same still-pending instruction; they cannot
-        // re-arm it, extend expiry or create another transfer or wallet debit.
-        if (!preparing && !stored.approvedAt) {
-          await tx.transferAttempt.update({
-            where: { id: attempt.id },
-            data: {
-              metadata: {
-                ...metadata,
-                transferApproval: {
-                  ...stored,
-                  approvedAt: new Date().toISOString(),
-                },
+      )
+        this.reject();
+      // Provider retries approve the same still-pending instruction; they cannot
+      // re-arm it, extend expiry or create another transfer or wallet debit.
+      if (!preparing && !stored.approvedAt) {
+        await tx.transferAttempt.update({
+          where: { id: attempt.id },
+          data: {
+            metadata: {
+              ...metadata,
+              transferApproval: {
+                ...stored,
+                approvedAt: new Date().toISOString(),
               },
             },
-          });
-          await tx.auditLog.create({
-            data: {
-              action: 'PAYSTACK_TRANSFER_AUTO_APPROVED',
-              targetType: 'Transaction',
-              targetId: transaction.id,
-              reference: payload.reference,
-              metadata: {
-                userId: transaction.userId,
-                amount: transaction.amount.toFixed(2),
-                currency: 'NGN',
-              },
+          },
+        });
+        await tx.auditLog.create({
+          data: {
+            action: 'PAYSTACK_TRANSFER_AUTO_APPROVED',
+            targetType: 'Transaction',
+            targetId: transaction.id,
+            reference: payload.reference,
+            metadata: {
+              userId: transaction.userId,
+              amount: fromMinorUnit(payload.amount).toFixed(2),
+              currency: 'NGN',
             },
-          });
-        }
+          },
+        });
+      }
+    };
+    if (client) await check(client);
+    else await this.prisma.$transaction(check, { maxWait: 500, timeout: 2000 });
+  }
+
+  private async assertExchangeReservation(
+    tx: Prisma.TransactionClient,
+    attempt: Reservation,
+    payload: PaystackTransferApprovalDto,
+    preparing: boolean,
+  ) {
+    const transaction = attempt.transaction;
+    if (
+      this.config.get('PAYSTACK_EXCHANGE_USE_CASE_APPROVED') !== true ||
+      this.config.get('KORA_EXCHANGE_USE_CASE_APPROVED') !== true ||
+      this.config.get('KORA_GHS_ENABLED') !== true ||
+      !isKycTierAtLeast(transaction.user.kycTier, 'TIER_2') ||
+      attempt.status !== (preparing ? 'PENDING' : 'PROCESSING') ||
+      attempt.providerStatus !== (preparing ? 'RESERVED' : 'DISPATCHING')
+    )
+      this.reject();
+
+    const order = await tx.providerExchangeOrder.findUnique({
+      where: { transactionId: transaction.id },
+      include: { quote: true },
+    });
+    if (
+      !order ||
+      order.status !== 'PROCESSING' ||
+      !order.fundedAt ||
+      order.userId !== transaction.userId ||
+      order.quote.userId !== transaction.userId ||
+      order.payoutReference !== payload.reference ||
+      payload.reference !== `px-${order.id.replaceAll('-', '')}` ||
+      this.record(attempt.metadata).orderId !== order.id ||
+      this.record(attempt.metadata).flow !== 'PROVIDER_EXCHANGE' ||
+      order.fundingReference !== `WALLET:${transaction.reference}` ||
+      transaction.reference !== `PX-${order.quoteId}`
+    )
+      this.reject();
+    const q = order.quote;
+    if (
+      q.fundingSource !== 'WALLET' ||
+      q.sourceCurrency !== 'GHS' ||
+      q.targetCurrency !== 'NGN' ||
+      q.destinationType !== 'BANK' ||
+      transaction.currency !== 'GHS' ||
+      !q.amount.eq(transaction.amount) ||
+      !q.fee.eq(transaction.fee) ||
+      !q.total.eq(q.amount.plus(q.fee)) ||
+      toMinorUnit(q.targetAmount) !== payload.amount
+    )
+      this.reject();
+    const entries = await tx.ledgerEntry.findMany({
+      where: { transactionId: transaction.id },
+      include: { wallet: { select: { userId: true } } },
+    });
+    const debit = entries.find(
+      (e) =>
+        e.source === 'EXCHANGE_PROVIDER_RESERVATION' && e.direction === 'DEBIT',
+    );
+    if (
+      !debit ||
+      debit.wallet.userId !== order.userId ||
+      debit.reference !== transaction.reference ||
+      debit.currency !== 'GHS' ||
+      !debit.amount.eq(q.total) ||
+      entries.some((e) => e.source === 'EXCHANGE_PROVIDER_REVERSAL')
+    )
+      this.reject();
+    const pin = await tx.transactionPinCredential.findUnique({
+      where: { userId: order.userId },
+      select: { resetHoldUntil: true },
+    });
+    if (pin?.resetHoldUntil && pin.resetHoldUntil > new Date()) this.reject();
+    await this.hold.assertSettlementAllowed(
+      {
+        operation: 'EXCHANGE',
+        userId: order.userId,
+        reference: payload.reference,
+        currency: 'NGN',
+        provider: 'PAYSTACK',
       },
-      { maxWait: 500, timeout: 2000 },
+      tx,
     );
   }
 
