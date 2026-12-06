@@ -25,7 +25,7 @@ import { reserveCurrencyLimit } from '../kora/kora-limits';
 import {
   type FundedOrder,
   orderInclude,
-  orderView,
+  adminOrderView,
 } from './provider-exchange.service';
 import {
   configuredExchangePilot,
@@ -103,6 +103,56 @@ export class ProviderExchangeSettlementService {
     });
   }
 
+  async resolveRefundConflict(id: string, adminId: string, note: string) {
+    const reason = note.trim();
+    if (reason.length < 10 || reason.length > 500)
+      throw new BadRequestException(
+        'Describe the resolution in 10 to 500 characters',
+      );
+    return serialMoney(this.prisma, async (tx) => {
+      await this.requireActiveAdmin(tx, adminId);
+      const order = await tx.providerExchangeOrder.findUnique({
+        where: { id },
+        select: { status: true, payoutReference: true },
+      });
+      if (!order) throw new NotFoundException('Exchange not found');
+      if (order.status !== 'REFUNDED' || !order.payoutReference)
+        throw new ConflictException(
+          'This order has no refund conflict to resolve',
+        );
+      const changed = await tx.providerExchangeOrder.updateMany({
+        where: { id, refundConflictOpen: true },
+        data: { refundConflictOpen: false },
+      });
+      if (changed.count)
+        await tx.auditLog.create({
+          data: {
+            adminId,
+            action: 'PROVIDER_EXCHANGE_REFUND_CONFLICT_RESOLVED',
+            targetType: 'ProviderExchangeOrder',
+            targetId: id,
+            reference: order.payoutReference,
+            reason,
+          },
+        });
+      else if (
+        !(await tx.auditLog.findFirst({
+          where: {
+            targetId: id,
+            action: 'PROVIDER_EXCHANGE_REFUND_CONFLICT_RESOLVED',
+            adminId,
+            reason,
+          },
+          select: { id: true },
+        }))
+      )
+        throw new ConflictException(
+          'No open refund conflict. Check the audit history before recording a resolution.',
+        );
+      return { resolved: true };
+    });
+  }
+
   private async requireActiveAdmin(
     db: Pick<PrismaService, 'user'>,
     adminId: string,
@@ -121,7 +171,7 @@ export class ProviderExchangeSettlementService {
       include: orderInclude,
     });
     if (!existing) throw new NotFoundException('Exchange not found');
-    if (existing.payoutReference) return orderView(existing);
+    if (existing.payoutReference) return adminOrderView(existing);
     if (!this.capabilities.get().exchange)
       throw new ServiceUnavailableException(
         'Exchange payouts are awaiting merchant activation',
@@ -442,7 +492,7 @@ export class ProviderExchangeSettlementService {
         /* An accepted transfer may have lost its response. Do not release funds or send again. */
       }
     }
-    return orderView(
+    return adminOrderView(
       await this.prisma.providerExchangeOrder.findUniqueOrThrow({
         where: { id },
         include: orderInclude,
@@ -560,6 +610,40 @@ export class ProviderExchangeSettlementService {
         where: { id: order.id },
         include: orderInclude,
       });
+      if (row.status === 'REFUNDED' && status === 'success') {
+        const alert = await tx.paymentNotification.createMany({
+          data: {
+            eventKey: `exchange-paid-after-refund:${row.id}`,
+            orderId: row.id,
+            title: `Wallet refunded. ${provider} reports this payout succeeded. Review payout ${reference}.`,
+          },
+          skipDuplicates: true,
+        });
+        if (alert.count) {
+          await tx.providerExchangeOrder.update({
+            where: { id: row.id },
+            data: { refundConflictOpen: true },
+          });
+          await tx.auditLog.create({
+            data: {
+              action: 'PROVIDER_EXCHANGE_PAID_AFTER_REFUND',
+              targetType: 'ProviderExchangeOrder',
+              targetId: row.id,
+              reference,
+              metadata: {
+                provider,
+                orderStatus: row.status,
+                providerStatus: status,
+                refundAmount: q.total.toFixed(2),
+                refundCurrency: q.sourceCurrency,
+                payoutAmount: q.targetAmount.toFixed(2),
+                payoutCurrency: q.targetCurrency,
+              },
+            },
+          });
+        }
+        return { needsReview: !!alert.count || row.refundConflictOpen };
+      }
       if (
         row.status === 'REFUNDED' ||
         (row.status === 'SENT' && status !== 'reversed') ||

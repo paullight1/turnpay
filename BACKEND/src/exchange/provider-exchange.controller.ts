@@ -23,6 +23,7 @@ import { ProviderExchangeSettlementService } from './provider-exchange-settlemen
 import {
   ProviderExchangeQuoteDto,
   ProviderOrdersQueryDto,
+  ResolveRefundConflictDto,
   CreateProviderExchangeDto,
 } from './dto/provider-exchange.dto';
 import { KoraReleaseDto } from '../kora/dto/kora.dto';
@@ -133,6 +134,14 @@ export class AdminProviderExchangeController {
     @Headers('idempotency-key') key: string,
   ) {
     return this.notificationService.read(user.userId, id, key);
+  }
+  @Post('orders/:id/resolve-refund-conflict')
+  resolveRefundConflict(
+    @CurrentUser() user: { userId: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ResolveRefundConflictDto,
+  ) {
+    return this.settlement.resolveRefundConflict(id, user.userId, dto.reason);
   }
   @Post('orders/:id/send')
   @Throttle({ default: { limit: 5, ttl: 60000 } })

@@ -8,7 +8,7 @@ import {
   HttpException,
   InternalServerErrorException,
 } from '@nestjs/common';
-import { Observable, of } from 'rxjs';
+import { map, Observable, of } from 'rxjs';
 import { lastValueFrom } from 'rxjs';
 import { createHash } from 'crypto';
 import { businessRequestFingerprint } from '../utils/financial-request';
@@ -62,6 +62,25 @@ export function getAuthMutationIdempotencyPolicy(
   }
 
   return null;
+}
+
+// Older customer order responses can remain in Redis or PostgreSQL after an upgrade.
+function customerSafeReplay(path: string, value: unknown): unknown {
+  if (
+    !path.startsWith('/api/exchange/provider/') ||
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value)
+  )
+    return value;
+  const result = { ...value } as Record<string, unknown>;
+  delete result.reason;
+  if (result.order && typeof result.order === 'object') {
+    const order = { ...result.order } as Record<string, unknown>;
+    delete order.reason;
+    result.order = order;
+  }
+  return result;
 }
 
 @Injectable()
@@ -150,14 +169,14 @@ export class IdempotencyInterceptor implements NestInterceptor {
           { idempotencyKeyDigest: keyDigest.slice(0, 12) },
           'Idempotency key matched, returning cached response',
         );
-        return of(cached.response);
+        return of(customerSafeReplay(normalizedPath, cached.response));
       }
 
       this.logger.info(
         { idempotencyKeyDigest: keyDigest.slice(0, 12) },
         'Idempotency key matched, returning cached response',
       );
-      return of(cached);
+      return of(customerSafeReplay(normalizedPath, cached));
     }
 
     const existingRecord = await this.prisma.idempotencyRecord.findUnique({
@@ -180,7 +199,9 @@ export class IdempotencyInterceptor implements NestInterceptor {
         encryptionContext,
       );
       if (resolved) {
-        return resolved;
+        return resolved.pipe(
+          map((value) => customerSafeReplay(normalizedPath, value)),
+        );
       }
 
       // Lease expired on a stranded IN_PROGRESS record (handler crashed

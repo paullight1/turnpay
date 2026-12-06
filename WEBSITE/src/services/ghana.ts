@@ -25,6 +25,7 @@ export type ProviderExchangeOrder = {
   status: string;
   fundedAt: string | null;
   autoReleasePending?: boolean;
+  refundConflictOpen?: boolean;
   payoutReference: string | null;
   reason: string | null;
   createdAt: string;
@@ -70,6 +71,12 @@ export const providerAdminApi = {
     apiClient.post(
       `/api/admin/exchange/provider/orders/${id}/send`,
       { reason, honorExpiredQuote },
+      withIdempotencyKey(key),
+    ),
+  resolveRefundConflict: (id: string, reason: string, key: string) =>
+    apiClient.post(
+      `/api/admin/exchange/provider/orders/${id}/resolve-refund-conflict`,
+      { reason },
       withIdempotencyKey(key),
     ),
   refresh: (id: string) =>

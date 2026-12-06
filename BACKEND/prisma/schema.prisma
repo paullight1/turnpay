@@ -1323,6 +1323,7 @@ model ProviderExchangeOrder {
   createKeyHash    String
   status           String                  @default("AWAITING_PAYMENT")
   autoReleasePending Boolean               @default(false)
+  refundConflictOpen Boolean               @default(false)
   fundingReference String?                 @unique
   fundedAt         DateTime?
   payoutReference  String?                 @unique

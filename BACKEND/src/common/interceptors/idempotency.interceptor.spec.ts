@@ -86,6 +86,37 @@ describe('IdempotencyInterceptor', () => {
       .update(JSON.stringify(body ?? {}))
       .digest('hex')}`;
 
+  it.each(['redis', 'database'])(
+    'removes private notes from legacy %s exchange recovery replays',
+    async (source) => {
+      const record = {
+        status: 'COMPLETED',
+        requestHash: hashBody({}),
+        response: {
+          order: { id: 'order', reason: 'internal payout note' },
+          canRequote: false,
+        },
+      };
+      if (source === 'redis')
+        redis.get.mockResolvedValue(JSON.stringify(record));
+      else prisma.idempotencyRecord.findUnique.mockResolvedValue(record);
+      const handler = { handle: jest.fn() };
+      const interceptor = new IdempotencyInterceptor(
+        redis as never,
+        prisma as never,
+        logger as never,
+      );
+      const response = await interceptor.intercept(
+        makeContext({}, { path: '/api/exchange/provider/quotes/test/recover' }),
+        handler,
+      );
+      await expect(lastValueFrom(response)).resolves.toEqual({
+        order: { id: 'order' },
+        canRequote: false,
+      });
+      expect(handler.handle).not.toHaveBeenCalled();
+    },
+  );
   it('rejects a warm Redis idempotency hit when the request body changed', async () => {
     const interceptor = new IdempotencyInterceptor(
       redis as any,
