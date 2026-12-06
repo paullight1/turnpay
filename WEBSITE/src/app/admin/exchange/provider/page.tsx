@@ -1,11 +1,7 @@
 "use client";
 import { useRef, useState } from "react";
 import Link from "next/link";
-import {
-  useQuery,
-  useInfiniteQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -41,11 +37,101 @@ import {
   type ProviderExchangeOrder,
 } from "@/services/ghana";
 
+function CheckPaymentStatus({ check }: { check: () => Promise<void> }) {
+  const inFlight = useRef(false);
+  const [busy, setBusy] = useState(false);
+  async function run() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    try {
+      await check();
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
+  return (
+    <Button variant="outline" disabled={busy} onClick={run}>
+      {busy ? "Checking…" : "Check payment status"}
+    </Button>
+  );
+}
+
+function RefundConflict({
+  order,
+  refresh,
+}: {
+  order: ProviderExchangeOrder;
+  refresh: () => Promise<void>;
+}) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const attempt = useRef<{ reason: string; key: string } | null>(null);
+  const inFlight = useRef(false);
+  async function resolve() {
+    const note = reason.trim();
+    if (inFlight.current || note.length < 10) return;
+    if (attempt.current?.reason !== note)
+      attempt.current = {
+        reason: note,
+        key: createManualExchangeIdempotencyKey(),
+      };
+    inFlight.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await providerAdminApi.resolveRefundConflict(
+        order.id,
+        note,
+        attempt.current.key,
+      );
+      await refresh();
+    } catch (err) {
+      setError(getErrorMessage(err, "Could not record the resolution."));
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="space-y-3 rounded-lg border border-destructive/40 p-3">
+      <p className="font-semibold">Payout confirmed after wallet refund</p>
+      <p className="break-all text-sm">
+        Review the provider payment using reference {order.payoutReference}.
+      </p>
+      <Label htmlFor={`resolution-${order.id}`}>How was this resolved?</Label>
+      <Input
+        id={`resolution-${order.id}`}
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+        maxLength={500}
+        disabled={busy}
+      />
+      <p className="text-xs">
+        Recording a resolution closes this review. Wallet and payout amounts
+        stay the same.
+      </p>
+      <Button onClick={resolve} disabled={busy || reason.trim().length < 10}>
+        {busy ? "Saving…" : "Record resolution"}
+      </Button>
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
+
 export default function ProviderExchangeQueue() {
   const { profile } = useAuth();
   const allowed = hasAdminAccess(profile);
   const client = useQueryClient();
-  const [filter, setFilter] = useState("READY");
+  const [filter, changeFilter] = useState("READY");
+  const [cursors, setCursors] = useState<string[]>([]);
+  const cursor = cursors.at(-1);
+  function setFilter(value: string) {
+    setCursors([]);
+    changeFilter(value);
+  }
   const [selected, setSelected] = useState<ProviderExchangeOrder | null>(null);
   const [reason, setReason] = useState("");
   const [honor, setHonor] = useState(false);
@@ -58,17 +144,20 @@ export default function ProviderExchangeQueue() {
     reason: string;
     honor: boolean;
   } | null>(null);
-  const orders = useInfiniteQuery({
+  const latest = useQuery({
     queryKey: ["provider-exchange-orders", profile?.id, filter],
-    initialPageParam: undefined as string | undefined,
-    queryFn: async ({ pageParam }) =>
-      (await providerAdminApi.orders(filter, pageParam)).data,
-    getNextPageParam: (last) => last.nextCursor ?? undefined,
+    queryFn: async () => (await providerAdminApi.orders(filter)).data,
     enabled: allowed,
-    refetchInterval: (query) => 15000 * (query.state.data?.pages.length || 1),
+    refetchInterval: 15000,
     refetchIntervalInBackground: false,
+  });
+  const older = useQuery({
+    queryKey: ["provider-exchange-orders", profile?.id, filter, cursor],
+    queryFn: async () => (await providerAdminApi.orders(filter, cursor)).data,
+    enabled: allowed && !!cursor,
     refetchOnWindowFocus: false,
   });
+  const orders = cursor ? older : latest;
   const notifications = useQuery({
     queryKey: ["provider-exchange-notifications", profile?.id],
     queryFn: async () => (await providerAdminApi.notifications()).data,
@@ -82,14 +171,16 @@ export default function ProviderExchangeQueue() {
     enabled: allowed,
     staleTime: 60000,
   });
-  const all = orders.data?.pages.flatMap((page) => page.items) ?? [];
-  const counts = orders.data?.pages[0]?.counts ?? {};
-  const visible =
-    filter === "ALL" ? all : all.filter((order) => order.status === filter);
+  const counts = latest.data?.counts;
+  const visible = orders.data?.items ?? [];
   async function refresh() {
     await Promise.all([
-      client.invalidateQueries({ queryKey: ["provider-exchange-orders", profile?.id] }),
-      client.invalidateQueries({ queryKey: ["provider-exchange-notifications", profile?.id] }),
+      client.invalidateQueries({
+        queryKey: ["provider-exchange-orders", profile?.id],
+      }),
+      client.invalidateQueries({
+        queryKey: ["provider-exchange-notifications", profile?.id],
+      }),
     ]);
   }
   async function send() {
@@ -175,7 +266,7 @@ export default function ProviderExchangeQueue() {
               >
                 <Glyph className="mb-3 size-5 text-muted-foreground" />
                 <span className="block text-3xl font-bold tabular-nums">
-                  {counts[String(status)] ?? 0}
+                  {counts ? (counts[String(status)] ?? 0) : "—"}
                 </span>
                 <span className="text-xs font-medium sm:text-sm">
                   {String(label)}
@@ -230,7 +321,11 @@ export default function ProviderExchangeQueue() {
             role="alert"
             className="rounded-xl border border-destructive/30 p-5"
           >
-            <p>{orders.data ? "Refresh failed. Showing the last loaded payments." : "Exchange payments could not load."}</p>
+            <p>
+              {orders.data
+                ? "Refresh failed. Showing the last loaded payments."
+                : "Exchange payments could not load."}
+            </p>
             <Button className="mt-3" onClick={() => void orders.refetch()}>
               Try again
             </Button>
@@ -289,10 +384,16 @@ export default function ProviderExchangeQueue() {
                     · {order.reference}
                   </p>
                 </div>
-                {order.status === "READY" && (order.autoReleasePending || order.reason) && (
-                  <p className="text-sm">
-                    {order.autoReleasePending ? "Queued for automatic payout" : order.reason}
-                  </p>
+                {order.status === "READY" &&
+                  (order.autoReleasePending || order.reason) && (
+                    <p className="text-sm">
+                      {order.autoReleasePending
+                        ? "Queued for automatic payout"
+                        : order.reason}
+                    </p>
+                  )}
+                {order.refundConflictOpen && (
+                  <RefundConflict order={order} refresh={refresh} />
                 )}
                 {order.status === "NEEDS_REVIEW" && (
                   <p className="text-sm">
@@ -317,14 +418,16 @@ export default function ProviderExchangeQueue() {
                         }}
                       >
                         <ArrowUpRight className="size-4" />
-                        {order.autoReleasePending ? "Release manually" :
-                          order.quote.targetCurrency === "NGN" ? "Send naira" : "Send cedis"}
+                        {order.autoReleasePending
+                          ? "Release manually"
+                          : order.quote.targetCurrency === "NGN"
+                            ? "Send naira"
+                            : "Send cedis"}
                       </Button>
                     )}
                   {order.payoutReference && order.status !== "SENT" && (
-                    <Button
-                      variant="outline"
-                      onClick={async () => {
+                    <CheckPaymentStatus
+                      check={async () => {
                         try {
                           await providerAdminApi.refresh(order.id);
                           await refresh();
@@ -337,24 +440,37 @@ export default function ProviderExchangeQueue() {
                           );
                         }
                       }}
-                    >
-                      Check payment status
-                    </Button>
+                    />
                   )}
                 </div>
               </CardContent>
             </Card>
           ))}
         </div>
-        {orders.hasNextPage && (
-          <Button
-            variant="outline"
-            disabled={orders.isFetchingNextPage}
-            onClick={() => void orders.fetchNextPage()}
-          >
-            Load more payments
-          </Button>
-        )}
+        <div className="flex gap-2">
+          {cursor && (
+            <Button
+              variant="outline"
+              onClick={() => setCursors((items) => items.slice(0, -1))}
+            >
+              Newer payments
+            </Button>
+          )}
+          {orders.data?.nextCursor && (
+            <Button
+              variant="outline"
+              onClick={() => {
+                const next = orders.data?.nextCursor;
+                if (next)
+                  setCursors((items) =>
+                    items.includes(next) ? items : [...items, next],
+                  );
+              }}
+            >
+              Older payments
+            </Button>
+          )}
+        </div>
         {error && !selected && (
           <p
             role="alert"
@@ -369,7 +485,7 @@ export default function ProviderExchangeQueue() {
               Recent payment notifications ({notifications.data.length})
             </summary>
             <ul className="mt-4 space-y-3">
-              {notifications.data.slice(0, 10).map((item) => (
+              {notifications.data.map((item) => (
                 <li
                   key={item.id}
                   className="flex items-center justify-between gap-3 text-sm"

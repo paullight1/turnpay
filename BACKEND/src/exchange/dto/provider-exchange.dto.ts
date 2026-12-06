@@ -1,4 +1,12 @@
-import { IsIn, IsOptional, IsString, IsUUID, Matches } from 'class-validator';
+import {
+  IsIn,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  MaxLength,
+  MinLength,
+} from 'class-validator';
 export class ProviderExchangeQuoteDto {
   @IsIn(['GHS', 'NGN']) sourceCurrency!: 'GHS' | 'NGN';
   @IsIn(['WALLET', 'EXTERNAL']) fundingSource!: 'WALLET' | 'EXTERNAL';
@@ -25,4 +33,8 @@ export class ProviderOrdersQueryDto {
   ])
   status?: string;
   @IsOptional() @IsUUID() cursor?: string;
+}
+
+export class ResolveRefundConflictDto {
+  @IsString() @MinLength(10) @MaxLength(500) reason!: string;
 }

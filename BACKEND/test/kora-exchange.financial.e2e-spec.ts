@@ -421,6 +421,101 @@ describe('Provider exchange financial integrity', () => {
     expect(
       (await walletBalance(db, fixture.users.sender.id, 'GHS')).toFixed(2),
     ).toBe('1000.00');
+    const alerts = { eventKey: `exchange-paid-after-refund:${order.id}` };
+    expect(await db.paymentNotification.count({ where: alerts })).toBe(0);
+    verification.status = 'success';
+    const checks = await Promise.all([
+      settlement.reconcile(ref, 'KORA'),
+      settlement.reconcile(ref, 'KORA'),
+    ]);
+    expect(checks).toEqual([{ needsReview: true }, { needsReview: true }]);
+    expect(await db.paymentNotification.findMany({ where: alerts })).toEqual([
+      expect.objectContaining({
+        orderId: order.id,
+        audience: 'ADMIN',
+        title: expect.stringContaining(ref),
+      }),
+    ]);
+    expect(
+      await db.auditLog.findMany({
+        where: {
+          targetId: order.id,
+          action: 'PROVIDER_EXCHANGE_PAID_AFTER_REFUND',
+        },
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        reference: ref,
+        metadata: expect.objectContaining({
+          provider: 'KORA',
+          refundAmount: '10.10',
+          payoutAmount: '1000.00',
+        }),
+      }),
+    ]);
+    expect((await service.get(fixture.users.sender.id, order.id)).status).toBe(
+      'REFUNDED',
+    );
+    expect(
+      (await walletBalance(db, fixture.users.sender.id, 'GHS')).toFixed(2),
+    ).toBe('1000.00');
+    expect(
+      kora.request.mock.calls.filter(
+        ([, path]) => path === '/transactions/disburse/remittance',
+      ),
+    ).toHaveLength(1);
+    const sender = fixture.users.sender.id;
+    const admin = fixture.users.requesterAdmin.id;
+    const attention = await service.listAdmin({ status: 'NEEDS_REVIEW' });
+    expect(attention.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: order.id,
+          status: 'REFUNDED',
+          refundConflictOpen: true,
+          reason: 'Wallet exchange pilot',
+        }),
+      ]),
+    );
+    expect(attention.counts.NEEDS_REVIEW).toBeGreaterThanOrEqual(1);
+    expect(await service.get(sender, order.id)).not.toHaveProperty('reason');
+    expect(
+      (await service.list(sender)).find((item) => item.id === order.id),
+    ).not.toHaveProperty('reason');
+    expect(
+      (await service.recoverQuote(sender, order.quote.id)).order,
+    ).not.toHaveProperty('reason');
+    await expect(
+      settlement.resolveRefundConflict(
+        order.id,
+        sender,
+        'Customer attempted closure',
+      ),
+    ).rejects.toThrow();
+    const note = 'Matched payout and wallet records with treasury';
+    await Promise.all([
+      settlement.resolveRefundConflict(order.id, admin, note),
+      settlement.resolveRefundConflict(order.id, admin, note),
+    ]);
+    expect(
+      await db.auditLog.count({
+        where: {
+          action: 'PROVIDER_EXCHANGE_REFUND_CONFLICT_RESOLVED',
+          targetId: order.id,
+          adminId: admin,
+          reason: note,
+        },
+      }),
+    ).toBe(1);
+    await expect(settlement.reconcile(ref)).resolves.toEqual({
+      needsReview: false,
+    });
+    expect(
+      (await service.listAdmin({ status: 'NEEDS_REVIEW' })).items.map(
+        (i) => i.id,
+      ),
+    ).not.toContain(order.id);
+    expect((await walletBalance(db, sender, 'GHS')).toFixed(2)).toBe('1000.00');
     expect(paystack.request).not.toHaveBeenCalled();
   });
 

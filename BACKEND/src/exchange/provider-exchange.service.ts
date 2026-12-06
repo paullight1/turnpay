@@ -74,7 +74,6 @@ export function orderView(row: FundedOrder) {
     fundedAt: row.fundedAt,
     autoReleasePending: row.autoReleasePending,
     payoutReference: row.payoutReference,
-    reason: row.reason,
     createdAt: row.createdAt,
     quote: quoteView(row.quote),
     payment: row.collectionIntent
@@ -84,6 +83,14 @@ export function orderView(row: FundedOrder) {
           authorization: row.collectionIntent.authorization,
         }
       : null,
+  };
+}
+
+export function adminOrderView(row: FundedOrder) {
+  return {
+    ...orderView(row),
+    reason: row.reason,
+    refundConflictOpen: row.refundConflictOpen,
   };
 }
 
@@ -301,22 +308,31 @@ export class ProviderExchangeService {
       input.status && input.status !== 'ALL' ? input.status : undefined;
     const [rows, groups] = await Promise.all([
       this.prisma.providerExchangeOrder.findMany({
-        where: { ...(status ? { status } : {}) },
+        where:
+          status === 'NEEDS_REVIEW'
+            ? { OR: [{ status }, { refundConflictOpen: true }] }
+            : { status },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: 51,
         ...(input.cursor ? { cursor: { id: input.cursor }, skip: 1 } : {}),
         include: orderInclude,
       }),
       this.prisma.providerExchangeOrder.groupBy({
-        by: ['status'],
+        by: ['status', 'refundConflictOpen'],
         _count: { _all: true },
       }),
     ]);
     const items = rows.slice(0, 50);
+    const counts: Record<string, number> = {};
+    for (const group of groups) {
+      counts[group.status] = (counts[group.status] ?? 0) + group._count._all;
+      if (group.refundConflictOpen && group.status !== 'NEEDS_REVIEW')
+        counts.NEEDS_REVIEW = (counts.NEEDS_REVIEW ?? 0) + group._count._all;
+    }
     return {
-      items: items.map(orderView),
+      items: items.map(adminOrderView),
       nextCursor: rows.length > 50 ? items.at(-1)!.id : null,
-      counts: Object.fromEntries(groups.map((g) => [g.status, g._count._all])),
+      counts,
     };
   }
   async create(

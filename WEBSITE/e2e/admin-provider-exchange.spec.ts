@@ -45,6 +45,11 @@ test("provider queue sends once and keeps Sending until confirmed, on a small sc
     }),
   );
   let sends = 0;
+  let checks = 0;
+  let latestReadyReads = 0;
+  let olderReads = 0;
+  let finishCheck!: () => void;
+  const checking = new Promise<void>(resolve => { finishCheck = resolve; });
   const notification = {
     id: "33333333-3333-4333-8333-333333333333",
     orderId: "22222222-2222-4222-8222-222222222222",
@@ -80,7 +85,19 @@ test("provider queue sends once and keeps Sending until confirmed, on a small sc
     autoReleasePending: true,
     quote: { ...order.quote, fundingSource: "WALLET", destinationName: "Pilot receiver" },
   };
+  const conflict = { ...order, id: "55555555-5555-4555-8555-555555555555", status: "REFUNDED", payoutReference: "px-refund-test", refundConflictOpen: true };
   await page.route("**/api/admin/exchange/provider/**", async (route) => {
+    if (route.request().url().endsWith("/refresh")) {
+      checks++;
+      await checking;
+      return route.fulfill({ json: { refreshed: true } });
+    }
+    if (route.request().url().endsWith("/resolve-refund-conflict")) {
+      expect(route.request().headers()["idempotency-key"]).toBeTruthy();
+      expect(route.request().postDataJSON().reason).toBe("Matched with treasury records");
+      conflict.refundConflictOpen = false;
+      return route.fulfill({ json: { resolved: true } });
+    }
     if (route.request().url().endsWith("/notifications"))
       return route.fulfill({ json: [notification] });
     if (route.request().url().endsWith("/read")) {
@@ -94,10 +111,17 @@ test("provider queue sends once and keeps Sending until confirmed, on a small sc
       return route.fulfill({ json: order });
     }
     const status = new URL(route.request().url()).searchParams.get("status");
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    if (cursor) {
+      olderReads++;
+      return route.fulfill({json: { items: [{ ...order, reference: "PX-older" }], nextCursor: null, counts: {} }});
+    }
+    if (status === "READY") latestReadyReads++;
     return route.fulfill({
       json: {
-        items: [order, pilot].filter((row) => !status || status === "ALL" || status === row.status),
-        nextCursor: null,
+        items: status === "NEEDS_REVIEW" ? (conflict.refundConflictOpen ? [conflict] : []) :
+          [order, pilot].filter((row) => !status || status === "ALL" || status === row.status),
+        nextCursor: status === "READY" ? pilot.id : null,
         counts: { [order.status]: 1 },
       },
     });
@@ -144,6 +168,12 @@ test("provider queue sends once and keeps Sending until confirmed, on a small sc
     fullPage: true,
   });
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", {name: "Older payments"}).click();
+  await expect(page.getByText(/PX-older/)).toBeVisible();
+  const priorReads = latestReadyReads;
+  await expect.poll(() => latestReadyReads, {timeout: 25000}).toBeGreaterThan(priorReads);
+  expect(olderReads).toBe(1);
+  await page.getByRole("button", {name: "Newer payments"}).click();
   await page.getByRole("button", { name: "Send naira", exact: true }).click();
   await expect(page.getByRole("dialog")).toContainText("Verified Receiver");
   await page
@@ -159,6 +189,18 @@ test("provider queue sends once and keeps Sending until confirmed, on a small sc
     .click();
   await page.getByRole("button", { name: "Mark read", exact: true }).click();
   await expect(page.getByText("Read", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Needs attention", exact: true }).click();
+  await expect(page.getByText("Payout confirmed after wallet refund")).toBeVisible();
+  await expect(page.getByText(/px-refund-test/)).toBeVisible();
+  const check = page.getByRole("button", { name: "Check payment status" });
+  await check.evaluate(el => { (el as HTMLButtonElement).click(); (el as HTMLButtonElement).click(); });
+  await expect(page.getByRole("button", { name: "Checking…" })).toBeDisabled();
+  finishCheck();
+  await expect(check).toBeEnabled();
+  expect(checks).toBe(1);
+  await page.getByLabel("How was this resolved?").fill("Matched with treasury records");
+  await page.getByRole("button", { name: "Record resolution" }).click();
+  await expect(page.getByText("No payments in this queue")).toBeVisible();
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= window.innerWidth,
